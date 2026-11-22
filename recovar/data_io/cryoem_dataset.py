@@ -155,6 +155,7 @@ class CryoEMDataset:
         "datadir",
         # Cached halfset datasets (invalidated on mutation)
         "_halfset_cache",
+        "_independent_halfset_cache",
     )
 
     def __init__(
@@ -282,6 +283,7 @@ class CryoEMDataset:
         self.ctf_file = None
         self.datadir = None
         self._halfset_cache = None
+        self._independent_halfset_cache = None
 
     # --- Metadata access (public API) ---
 
@@ -538,6 +540,18 @@ class CryoEMDataset:
         info = getattr(self.image_source, "info", None)
         return bool(getattr(info, "lazy", False))
 
+    def _halfset_state_fingerprint(self):
+        """Identity and a cheap content checksum of the arrays an independent halfset reload copies."""
+        out = []
+        for name in ("rotation_matrices", "translations", "CTF_params"):
+            a = getattr(self, name, None)
+            if a is None:
+                out += [None, None]
+            else:
+                arr = np.asarray(a)
+                out += [id(a), float(np.sum(arr, dtype=np.float64)) if arr.size else 0.0]
+        return tuple(out)
+
     def materialize_halfset_datasets(self, *, independent=None, lazy=None):
         """Build the two halfset datasets used by downstream kernels.
 
@@ -557,6 +571,28 @@ class CryoEMDataset:
         if independent and lazy is None:
             info = getattr(self.image_source, "info", None)
             lazy = bool(getattr(info, "lazy", False))
+
+        if independent:
+            # An independent reload re-parses the particle STAR and reopens every stack (minutes for millions of
+            # tilt images). compute_variance calls this once per noise iteration and per tilt, and the noise loop
+            # replaces the noise model between calls, so: reuse the reloaded pair while the poses/CTF it copied
+            # from this dataset are unchanged (identity + content checksum) and re-point its noise at this
+            # dataset's current noise model (the reload's own noise is only that remap, see
+            # reload_from_original_images).
+            key = (bool(lazy), *self._halfset_state_fingerprint())
+            cached = getattr(self, "_independent_halfset_cache", None)
+            if cached is None or cached[0] != key:
+                pair = tuple(self.get_halfset_dataset(h, independent=True, lazy=lazy) for h in range(2))
+                parent_idx = tuple(
+                    self.local_image_indices_from_original(self.halfset_original_image_indices(h), allow_missing=False)
+                    for h in range(2)
+                )
+                cached = (key, pair, parent_idx)
+                self._independent_halfset_cache = cached
+            _, pair, parent_idx = cached
+            for half, idx in zip(pair, parent_idx):
+                half.noise = None if self.noise is None else _ImageIndexRemappedNoiseAdapter(self.noise, idx)
+            return pair
 
         return tuple(
             self.get_halfset_dataset(
