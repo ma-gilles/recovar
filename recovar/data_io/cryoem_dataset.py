@@ -585,12 +585,16 @@ class CryoEMDataset:
                 pair = tuple(self.get_halfset_dataset(h, independent=True, lazy=lazy) for h in range(2))
                 parent_idx = tuple(
                     self.local_image_indices_from_original(self.halfset_original_image_indices(h), allow_missing=False)
-                    for h in range(2)
+                    if isinstance(half, CryoEMDataset)
+                    else None
+                    for h, half in enumerate(pair)
                 )
                 cached = (key, pair, parent_idx)
                 self._independent_halfset_cache = cached
             _, pair, parent_idx = cached
             for half, idx in zip(pair, parent_idx):
+                if not isinstance(half, CryoEMDataset):
+                    continue
                 half.noise = None if self.noise is None else _ImageIndexRemappedNoiseAdapter(self.noise, idx)
             return pair
 
