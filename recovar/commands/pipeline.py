@@ -642,6 +642,52 @@ def _noise_upper_bound_batch_size(grid_size: int, batch_size: int, gpu_budget_gb
     return utils.safe_batch_size(min(batch_size, int(working_gb / per_image_gb)))
 
 
+def _resolve_failed_noise_shells(noise_var, upper_bound, image_PS):
+    """Replace the shells in which the outside-mask noise estimate failed.
+
+    The outside-mask estimator deconvolves the mask from the power spectrum of the masked images. When the mask
+    leaves little background (a mask that nearly fills a small box) or the images carry a large mean, it returns
+    radial profiles that oscillate in sign from shell to shell. A non-positive shell above the DC shell is the
+    symptom, and the positive shells of such a profile are not trustworthy either. The pipeline used to set only
+    the negative shells to ``image_PS / 10``: a noise level ten times too low in alternate shells, which makes the
+    latent estimator over-weight them and leaves most of their noise power in the covariance.
+
+    Now: if any shell above DC is non-positive, every shell above DC is taken from the inside-mask upper bound
+    capped by the image power spectrum (the noise power cannot exceed the image power); where that bound is not
+    positive either, the image power spectrum is used. A non-positive DC shell alone is replaced the same way
+    without touching the other shells.
+
+    Args:
+        noise_var (numpy.ndarray): Outside-mask estimate after the upper-bound cap, one value per shell.
+        upper_bound (numpy.ndarray): Inside-mask upper bound per shell (may itself be non-positive).
+        image_PS (numpy.ndarray): Radial power spectrum of the images per shell.
+
+    Returns:
+        numpy.ndarray: Noise variance per shell, same dtype as ``noise_var``.
+    """
+    noise_var = np.asarray(noise_var)
+    upper_bound = np.asarray(upper_bound)
+    image_PS = np.asarray(image_PS)
+    failed = ~(noise_var > 0)
+    if not failed.any():
+        return noise_var
+    fallback = np.where(np.isfinite(upper_bound) & (upper_bound > 0), np.minimum(upper_bound, image_PS), image_PS)
+    if failed[1:].any():
+        logger.warning(
+            "Outside-mask noise estimate is non-positive in %d of %d shells above DC: the estimator failed "
+            "(too little background outside the mask, or images with a large mean). Using the inside-mask upper "
+            "bound capped by the image power spectrum in every shell above DC.",
+            int(failed[1:].sum()),
+            failed.size - 1,
+        )
+        replace = np.ones_like(failed)
+        replace[0] = failed[0]
+    else:
+        logger.info("Non-positive DC noise variance. Setting the DC shell from the upper bound / image power spectrum")
+        replace = failed
+    return np.where(replace, fallback, noise_var).astype(noise_var.dtype)
+
+
 def _estimate_noise(dataset, means, dilated_volume_mask, batch_size, args, noise_model, gpu_budget_gb=None):
     """Estimate radial noise variance from outside-mask and upper-bound methods.
 
@@ -722,9 +768,7 @@ def _estimate_noise(dataset, means, dilated_volume_mask, batch_size, args, noise
     else:
         noise_var_used = radial_noise_var_ubed
 
-    if (noise_var_used < 0).any():
-        logger.info("Negative noise variance detected. Setting to image power spectrum / 10")
-    noise_var_used = np.where(noise_var_used < 0, image_PS / 10, noise_var_used)
+    noise_var_used = _resolve_failed_noise_shells(noise_var_used, radial_ub_noise_var, image_PS)
 
     utils.report_memory_device(logger=logger)
     return {
