@@ -20,6 +20,15 @@ def _principal_component_random_seed(dataset):
     return 0
 
 
+def _knocks_out_mean_component(contrast_option):
+    """Whether the PCs are projected onto the complement of the mean (paper S3.2).
+
+    ``"contrast_qr"`` turns this on; the pipeline appends ``"_shared"`` for
+    ``--shared_contrast_across_tilts``, which must not turn it off.
+    """
+    return contrast_option in ("contrast_qr", "contrast_qr_shared")
+
+
 # NVTX domain for principal components operations
 NVTX_DOMAIN_PCA = "principal_components"
 
@@ -226,7 +235,8 @@ def estimate_principal_components(
     logger.info("memory after rescaling")
     utils.report_memory_device(logger=logger)
 
-    if options.contrast == "contrast_qr" or options.ignore_zero_frequency:
+    knock_out_mean = _knocks_out_mean_component(options.contrast)
+    if knock_out_mean or options.ignore_zero_frequency:
         c_time = time.time()
         # Keep reference (not copy) for debugging; numpy arrays below are reassigned, not mutated
         u["rescaled_no_contrast"] = u["rescaled"]
@@ -241,7 +251,7 @@ def estimate_principal_components(
             volume_shape,
             vol_batch_size,
             options.ignore_zero_frequency,
-            options.contrast == "contrast_qr",
+            knock_out_mean,
         )
 
         if not options.keep_intermediate:

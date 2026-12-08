@@ -528,6 +528,66 @@ def test_materialize_halfset_datasets_prefers_independent_reloads_for_lazy_sourc
     ]
 
 
+def test_materialize_halfset_datasets_reuses_independent_reloads_until_poses_change(monkeypatch):
+    fake_stack = _FakeImageStack(n_images=4, D=8, padding=0)
+    image_source = dataset.BackendImageSource(fake_stack, info=dataset.ImageSourceInfo(lazy=True))
+    metadata = dataset.ImageMetadata(
+        np.tile(np.eye(3, dtype=np.float32), (4, 1, 1)),
+        np.zeros((4, 2), dtype=np.float32),
+        np.zeros((4, 9), dtype=np.float32),
+    )
+    cryo = dataset.CryoEMDataset(image_source=image_source, voxel_size=1.0, metadata=metadata)
+    cryo.halfset_indices = [np.array([0, 2], dtype=np.int32), np.array([1, 3], dtype=np.int32)]
+    cryo.particles_file = "particles.star"
+    calls = []
+
+    def fake_get_halfset_dataset(self, halfset_id, *, independent=False, lazy=None):
+        calls.append(halfset_id)
+        return f"half{halfset_id}"
+
+    monkeypatch.setattr(dataset.CryoEMDataset, "get_halfset_dataset", fake_get_halfset_dataset)
+    first = cryo.materialize_halfset_datasets()
+    assert cryo.materialize_halfset_datasets() is first
+    assert calls == [0, 1]
+    cryo.rotation_matrices = np.tile(np.eye(3, dtype=np.float32), (4, 1, 1)) * -1.0
+    cryo.materialize_halfset_datasets()
+    assert calls == [0, 1, 0, 1]
+
+
+def test_materialize_halfset_datasets_reloads_after_mean_one_contrast_rescale(monkeypatch):
+    # set_contrasts rescales the CTF contrast column in place; contrasts normalised to mean 1 on a unit contrast
+    # column keep the array identity and its sum, and the cached reloads must still be dropped.
+    fake_stack = _FakeImageStack(n_images=4, D=8, padding=0)
+    image_source = dataset.BackendImageSource(fake_stack, info=dataset.ImageSourceInfo(lazy=True))
+    ctf = np.zeros((4, 9), dtype=np.float32)
+    ctf[:, core.CTFParamIndex.CONTRAST] = 1.0
+    metadata = dataset.ImageMetadata(
+        np.tile(np.eye(3, dtype=np.float32), (4, 1, 1)),
+        np.zeros((4, 2), dtype=np.float32),
+        ctf,
+    )
+    cryo = dataset.CryoEMDataset(image_source=image_source, voxel_size=1.0, metadata=metadata)
+    cryo.halfset_indices = [np.array([0, 2], dtype=np.int32), np.array([1, 3], dtype=np.int32)]
+    cryo.particles_file = "particles.star"
+    calls = []
+
+    def fake_get_halfset_dataset(self, halfset_id, *, independent=False, lazy=None):
+        calls.append(halfset_id)
+        return f"half{halfset_id}"
+
+    monkeypatch.setattr(dataset.CryoEMDataset, "get_halfset_dataset", fake_get_halfset_dataset)
+    cryo.materialize_halfset_datasets()
+    ctf_before = cryo.CTF_params
+    cryo.set_contrasts(np.array([0.5, 1.5, 1.5, 0.5], dtype=np.float32))
+    assert cryo.CTF_params is ctf_before
+    assert np.sum(cryo.CTF_params, dtype=np.float64) == 4.0  # same sum as before the rescale
+    cryo.materialize_halfset_datasets()
+    assert calls == [0, 1, 0, 1]
+    cryo.halfset_indices = [np.array([0, 1], dtype=np.int32), np.array([2, 3], dtype=np.int32)]
+    cryo.materialize_halfset_datasets()
+    assert calls == [0, 1, 0, 1, 0, 1]
+
+
 def test_materialize_halfset_datasets_keeps_subset_views_when_reload_is_unavailable(monkeypatch):
     fake_stack = _FakeImageStack(n_images=4, D=8, padding=0)
     image_source = dataset.BackendImageSource(

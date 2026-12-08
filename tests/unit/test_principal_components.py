@@ -677,3 +677,73 @@ def test_make_symmetric_columns_gpu(gpu_device):
     np.testing.assert_allclose(cpu_cols, gpu_cols, atol=1e-5, rtol=1e-5)
     np.testing.assert_array_equal(cpu_minus, gpu_minus)
     np.testing.assert_array_equal(cpu_good, gpu_good)
+
+
+@pytest.mark.parametrize(
+    "contrast, knocked_out",
+    [("contrast_qr", True), ("contrast_qr_shared", True), ("contrast", False), ("contrast_shared", False), ("none", False)],
+)
+def test_estimate_principal_components_knocks_out_mean_for_shared_qr_contrast(monkeypatch, contrast, knocked_out):
+    # --correct-contrast --shared_contrast_across_tilts sets options.contrast = "contrast_qr" + "_shared";
+    # the mean-component knock-out must still run.
+    mock_cryo = type(
+        "Cryo",
+        (),
+        {"volume_shape": (2, 2, 2), "grid_size": 2, "volume_size": 8, "dtype": np.complex64, "image_size": 4},
+    )()
+    options = AlgorithmOptions(
+        volume_mask_option="none",
+        zs_dim_to_test=[4],
+        contrast=contrast,
+        ignore_zero_frequency=False,
+        keep_intermediate=False,
+    )
+    cov_options = {
+        "column_sampling_scheme": "low_freqs",
+        "column_radius": 1,
+        "randomized_sketch_size": 2,
+        "disc_type": "linear_interp",
+        "disc_type_u": "linear_interp",
+        "mask_images_in_proj": False,
+        "n_pcs_to_compute": 2,
+    }
+    monkeypatch.setattr(
+        pc.covariance_estimation,
+        "compute_regularized_covariance_columns_in_batch",
+        lambda *args, **kwargs: (
+            {"est_mask": np.ones((8, 2), dtype=np.complex64)},
+            np.array([0, 1]),
+            np.array([0.1, 0.2]),
+        ),
+    )
+    monkeypatch.setattr(
+        pc,
+        "get_cov_svds",
+        lambda *args, **kwargs: (np.ones((8, 2), dtype=np.float32), np.array([2.0, 1.0], dtype=np.float32)),
+    )
+    monkeypatch.setattr(
+        pc,
+        "pca_by_projected_covariance",
+        lambda *args, **kwargs: (np.ones((8, 2), dtype=np.complex64), np.array([2.0, 1.0], dtype=np.float32)),
+    )
+    calls = []
+
+    def fake_knock_out(u, s, *args):
+        calls.append(args[-1])
+        return u, s
+
+    monkeypatch.setattr(pc, "knock_out_mean_component_2", fake_knock_out)
+    pc.estimate_principal_components(
+        dataset=mock_cryo,
+        options=options,
+        means=_make_means(8),
+        mean_prior=np.zeros(8, dtype=np.complex64),
+        volume_mask=np.ones(8, dtype=np.float32),
+        dilated_volume_mask=np.ones(8, dtype=np.float32),
+        valid_idx=np.arange(2),
+        batch_size=1,
+        gpu_memory_to_use=8,
+        covariance_options=cov_options,
+        vol_batch_size=3,
+    )
+    assert calls == ([True] if knocked_out else [])

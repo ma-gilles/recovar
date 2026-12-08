@@ -701,6 +701,61 @@ def _use_new_noise_estimator(args, noise_model):
     return bool(args.new_noise_est or args.premultiplied_ctf or noise_model in _RADIAL_PER_TILT_NOISE_MODELS)
 
 
+def _resolve_failed_noise_shells(noise_var, upper_bound, image_PS):
+    """Replace the shells in which the outside-mask noise estimate failed.
+
+    The outside-mask estimator deconvolves the mask from the power spectrum of
+    the masked images. When the mask leaves little background (a mask that
+    nearly fills a small box) or the images carry a large mean, it returns
+    radial profiles that oscillate in sign from shell to shell. A non-positive
+    shell above DC is the symptom, and the positive shells of such a profile
+    are not trustworthy either. Replacing only the negative shells (formerly
+    with ``image_PS / 10``) leaves a noise level ten times too low in
+    alternate shells, which makes the latent estimator over-weight them.
+
+    Per profile (the last axis indexes shells; a 2-D input holds one profile
+    per noise group, e.g. per tilt): if any shell above DC is non-positive,
+    every shell above DC is taken from the inside-mask upper bound capped by
+    the image power spectrum (the noise power cannot exceed the image power);
+    where that bound is not positive either, the image power spectrum is used.
+    A non-positive DC shell alone is replaced the same way without touching
+    the other shells. Healthy profiles are returned unchanged.
+
+    Args:
+        noise_var: Outside-mask estimate after the upper-bound cap,
+            ``(n_shells,)`` or ``(n_groups, n_shells)``.
+        upper_bound: Inside-mask upper bound, broadcastable to ``noise_var``
+            (may itself be non-positive).
+        image_PS: Image power spectrum, broadcastable to ``noise_var``.
+
+    Returns:
+        numpy.ndarray: Noise variance, same shape and dtype as ``noise_var``.
+    """
+    noise_var = np.asarray(noise_var)
+    failed = ~(noise_var > 0)
+    if not failed.any():
+        return noise_var
+    upper_bound = np.broadcast_to(np.asarray(upper_bound), noise_var.shape)
+    image_PS = np.broadcast_to(np.asarray(image_PS), noise_var.shape)
+    fallback = np.where(np.isfinite(upper_bound) & (upper_bound > 0), np.minimum(upper_bound, image_PS), image_PS)
+
+    profile_failed = failed[..., 1:].any(axis=-1)
+    replace = failed.copy()
+    replace[..., 1:] |= profile_failed[..., None]
+    if profile_failed.any():
+        logger.warning(
+            "Outside-mask noise estimate is non-positive above DC in %d of %d noise profile(s) (%d shells): the "
+            "estimator failed (too little background outside the mask, or images with a large mean). Using the "
+            "inside-mask upper bound capped by the image power spectrum in every shell above DC of those profiles.",
+            int(np.sum(profile_failed)),
+            int(profile_failed.size),
+            int(np.sum(failed[..., 1:])),
+        )
+    if (failed[..., 0] & ~profile_failed).any():
+        logger.info("Non-positive DC noise variance. Setting the DC shell from the upper bound / image power spectrum")
+    return np.where(replace, fallback, noise_var).astype(noise_var.dtype)
+
+
 def _estimate_noise(dataset, means, dilated_volume_mask, batch_size, args, noise_model, gpu_budget_gb=None):
     """Estimate radial noise variance from outside-mask and upper-bound methods.
 
@@ -802,9 +857,7 @@ def _estimate_noise(dataset, means, dilated_volume_mask, batch_size, args, noise
     else:
         noise_var_used = radial_noise_var_ubed
 
-    if (noise_var_used < 0).any():
-        logger.info("Negative noise variance detected. Setting to image power spectrum / 10")
-    noise_var_used = np.where(noise_var_used < 0, image_PS / 10, noise_var_used)
+    noise_var_used = _resolve_failed_noise_shells(noise_var_used, radial_ub_noise_var, image_PS)
 
     utils.report_memory_device(logger=logger)
     return {
@@ -888,6 +941,33 @@ def _build_focus_masks(args, means, volume_mask, volume_shape, dataset):
         return [complement_mask, focus_mask]
     else:
         return [focus_mask]
+
+
+def _repeat_contrast_option(shared_contrast_across_tilts: bool) -> str:
+    """Contrast option for the contrast do-over pass (``repeat == 1``).
+
+    The do-over keeps the first pass's contrast parameterisation: with
+    ``--shared_contrast_across_tilts`` the first pass estimates one contrast per
+    tilt-series particle, so the second pass must as well, otherwise it returns
+    one contrast per tilt image and cannot be combined with the first-pass
+    per-particle contrasts (nor saved as per-particle contrasts).
+    """
+    return "contrast_shared" if shared_contrast_across_tilts else "contrast"
+
+
+def _combine_repeat_contrasts(est_contrasts: dict, first_pass_contrasts) -> dict:
+    """Fold the first-pass contrasts (already applied to the CTF) back into the do-over estimates."""
+    first_pass_contrasts = np.asarray(first_pass_contrasts)
+    combined = {}
+    for key, value in est_contrasts.items():
+        value = np.asarray(value)
+        if value.shape != first_pass_contrasts.shape:
+            raise ValueError(
+                f"contrast do-over for zdim={key} returned contrasts of shape {value.shape} but the first pass "
+                f"used shape {first_pass_contrasts.shape}; per-image vs per-particle (shared across tilts) mismatch"
+            )
+        combined[key] = value * first_pass_contrasts
+    return combined
 
 
 def _compute_embeddings(means, u, s, dataset, volume_mask, options, gpu_memory, focus_masks, zdim_for_rest, args):
@@ -1624,7 +1704,7 @@ def standard_recovar_pipeline(args):
             contrasts_for_second /= np.mean(contrasts_for_second)
             # Embedding returns contrasts in original dataset order (no halfset reordering needed).
             ds.set_contrasts(contrasts_for_second)
-            options.contrast = "contrast"
+            options.contrast = _repeat_contrast_option(bool(args.shared_contrast_across_tilts))
 
         ##TODO: mean functions return a dict with volume sized arrays.
         ## I think none of them are on gpu which is good (nothing should be on gpu that absolutely has to be)
@@ -1931,10 +2011,8 @@ def standard_recovar_pipeline(args):
 
         ## Make sure this makes sense
         if repeat == 1:
-            for key in est_contrasts:
-                est_contrasts[key] = est_contrasts[key] * contrasts_for_second
-            for key in est_contrasts_noreg:
-                est_contrasts_noreg[key] = est_contrasts_noreg[key] * contrasts_for_second
+            est_contrasts = _combine_repeat_contrasts(est_contrasts, contrasts_for_second)
+            est_contrasts_noreg = _combine_repeat_contrasts(est_contrasts_noreg, contrasts_for_second)
 
     # --- Post-embedding: noise residual estimate ---
     zdim = np.max(options.zs_dim_to_test)
