@@ -9,6 +9,7 @@ Architecture:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Optional
 
@@ -55,6 +56,12 @@ def _prefetch_iter(iterable):
 
 def get_num_images_in_dataset(mrc_path, datadir=None, strip_prefix=None):
     return ImageLoader.image_count(mrc_path, datadir=datadir, strip_prefix=strip_prefix)
+
+
+def _array_digest(a):
+    """Shape, dtype and blake2b digest of an array's contents."""
+    arr = np.ascontiguousarray(np.asarray(a))
+    return arr.shape, arr.dtype.str, hashlib.blake2b(arr.view(np.uint8).reshape(-1), digest_size=16).digest()
 
 
 class _ImageIndexRemappedNoiseAdapter:
@@ -530,15 +537,17 @@ class CryoEMDataset:
         return bool(getattr(info, "lazy", False))
 
     def _halfset_state_fingerprint(self):
-        """Identity and a cheap content checksum of the arrays an independent halfset reload copies."""
+        """Content digest of the arrays an independent halfset reload copies, and of the halfset split.
+
+        A digest, not a sum: ``set_contrasts`` rescales the CTF contrast column in place by contrasts normalised
+        to mean 1, which leaves the sum (and the array identity) unchanged.
+        """
         out = []
         for name in ("rotation_matrices", "translations", "CTF_params"):
             a = getattr(self, name, None)
-            if a is None:
-                out += [None, None]
-            else:
-                arr = np.asarray(a)
-                out += [id(a), float(np.sum(arr, dtype=np.float64)) if arr.size else 0.0]
+            out.append(None if a is None else _array_digest(a))
+        halfsets = getattr(self, "halfset_indices", None)
+        out.append(None if halfsets is None else tuple(_array_digest(h) for h in halfsets))
         return tuple(out)
 
     def materialize_halfset_datasets(self, *, independent=None, lazy=None):
@@ -565,7 +574,7 @@ class CryoEMDataset:
             # An independent reload re-parses the particle STAR and reopens every stack (minutes for millions of
             # tilt images). compute_variance calls this once per noise iteration and per tilt, and the noise loop
             # replaces the noise model between calls, so: reuse the reloaded pair while the poses/CTF it copied
-            # from this dataset are unchanged (identity + content checksum) and re-point its noise at this
+            # from this dataset and the halfset split are unchanged (content digest) and re-point its noise at this
             # dataset's current noise model (the reload's own noise is only that remap, see
             # reload_from_original_images).
             key = (bool(lazy), *self._halfset_state_fingerprint())
