@@ -943,6 +943,33 @@ def _build_focus_masks(args, means, volume_mask, volume_shape, dataset):
         return [focus_mask]
 
 
+def _repeat_contrast_option(shared_contrast_across_tilts: bool) -> str:
+    """Contrast option for the contrast do-over pass (``repeat == 1``).
+
+    The do-over keeps the first pass's contrast parameterisation: with
+    ``--shared_contrast_across_tilts`` the first pass estimates one contrast per
+    tilt-series particle, so the second pass must as well, otherwise it returns
+    one contrast per tilt image and cannot be combined with the first-pass
+    per-particle contrasts (nor saved as per-particle contrasts).
+    """
+    return "contrast_shared" if shared_contrast_across_tilts else "contrast"
+
+
+def _combine_repeat_contrasts(est_contrasts: dict, first_pass_contrasts) -> dict:
+    """Fold the first-pass contrasts (already applied to the CTF) back into the do-over estimates."""
+    first_pass_contrasts = np.asarray(first_pass_contrasts)
+    combined = {}
+    for key, value in est_contrasts.items():
+        value = np.asarray(value)
+        if value.shape != first_pass_contrasts.shape:
+            raise ValueError(
+                f"contrast do-over for zdim={key} returned contrasts of shape {value.shape} but the first pass "
+                f"used shape {first_pass_contrasts.shape}; per-image vs per-particle (shared across tilts) mismatch"
+            )
+        combined[key] = value * first_pass_contrasts
+    return combined
+
+
 def _compute_embeddings(means, u, s, dataset, volume_mask, options, gpu_memory, focus_masks, zdim_for_rest, args):
     """Compute per-image embeddings for all requested zdim values.
 
@@ -1677,7 +1704,7 @@ def standard_recovar_pipeline(args):
             contrasts_for_second /= np.mean(contrasts_for_second)
             # Embedding returns contrasts in original dataset order (no halfset reordering needed).
             ds.set_contrasts(contrasts_for_second)
-            options.contrast = "contrast"
+            options.contrast = _repeat_contrast_option(bool(args.shared_contrast_across_tilts))
 
         ##TODO: mean functions return a dict with volume sized arrays.
         ## I think none of them are on gpu which is good (nothing should be on gpu that absolutely has to be)
@@ -1984,10 +2011,8 @@ def standard_recovar_pipeline(args):
 
         ## Make sure this makes sense
         if repeat == 1:
-            for key in est_contrasts:
-                est_contrasts[key] = est_contrasts[key] * contrasts_for_second
-            for key in est_contrasts_noreg:
-                est_contrasts_noreg[key] = est_contrasts_noreg[key] * contrasts_for_second
+            est_contrasts = _combine_repeat_contrasts(est_contrasts, contrasts_for_second)
+            est_contrasts_noreg = _combine_repeat_contrasts(est_contrasts_noreg, contrasts_for_second)
 
     # --- Post-embedding: noise residual estimate ---
     zdim = np.max(options.zs_dim_to_test)
