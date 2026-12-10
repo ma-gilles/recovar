@@ -200,6 +200,27 @@ def _e_step_half_inner(
     )
 
 
+@jax.jit
+def _grouped_posterior_given_contrast(H, g, h, contrast, lambdas, group_ids):
+    """Latent posterior shared by the images of a group, given one contrast per image.
+
+    With the contrasts ``c_i`` fixed, the images of a group give
+    ``z ~ N(A^{-1} q, A^{-1})`` with ``A = Lambda^{-1} + sum_i c_i^2 H_i`` and
+    ``q = sum_i (c_i g_i - c_i^2 h_i)``. Returns per-image ``E[z]``, ``E[c z]``, ``E[c^2 z]``
+    and ``E[c^2 z z^T]``, each image carrying its group's posterior and its own contrast.
+    """
+    n_slots = H.shape[0]
+    c = contrast
+    c2 = c**2
+    precision = jax.ops.segment_sum(c2[:, None, None] * H, group_ids, num_segments=n_slots) + jnp.diag(1.0 / lambdas)
+    rhs = jax.ops.segment_sum(c[:, None] * g - c2[:, None] * h, group_ids, num_segments=n_slots)
+    covariance = jnp.linalg.inv(precision)
+    mean = jnp.einsum("bij,bj->bi", covariance, rhs)
+    second_moment = covariance + mean[:, :, None] * mean[:, None, :]
+    mean_i = mean[group_ids]
+    return mean_i, c[:, None] * mean_i, c2[:, None] * mean_i, c2[:, None, None] * second_moment[group_ids]
+
+
 def E_M_step_batch_half(
     images_half,
     lhs_summed,
@@ -226,6 +247,7 @@ def E_M_step_batch_half(
     contrast_mean=1.0,
     contrast_variance=np.inf,
     group_ids=None,
+    group_contrast_shared=False,
 ):
     """Half-spectrum, upper-triangular-LHS variant of :func:`E_M_step_batch`.
 
@@ -234,8 +256,17 @@ def E_M_step_batch_half(
       LHS += CTF² ⊗ E[c²zz^T],  RHS += CTF·y·E[cz]^T - CTF·Aμ·E[c²z]^T
 
     ``group_ids`` (see :func:`_e_step_half_inner`) ties the images of one cryo-ET particle to a
-    single latent and a single contrast. The M-step sums are unchanged: each image contributes
-    with its particle's posterior moments.
+    single latent. The M-step sums are unchanged: each image contributes with its particle's
+    posterior moments. With a contrast model there are two cases:
+
+    * ``group_contrast_shared=True``: the particle has one contrast, marginalized jointly with
+      the latent from the statistics summed over its tilts.
+    * ``group_contrast_shared=False`` (the pipeline default for tilt series): every tilt has its
+      own contrast. A shared latent with several contrasts has no one-dimensional quadrature, so
+      each tilt's contrast is first estimated from that tilt alone (its marginal posterior mean)
+      and the particle's latent posterior is then computed given those contrasts
+      (:func:`_grouped_posterior_given_contrast`). The uncertainty of the contrasts is not
+      propagated, and the reported marginal likelihood is the per-tilt one.
     """
     basis_size = W_half.shape[1]
     tri_i, tri_j = np.triu_indices(basis_size)
@@ -250,6 +281,8 @@ def E_M_step_batch_half(
         z_prior_precision_diag = 1.0 / jnp.maximum(jnp.asarray(eigenvalues, dtype=W_half.real.dtype), 1e-12)
     else:
         z_prior_precision_diag = jnp.ones(basis_size, dtype=W_half.real.dtype)
+    ids = None if group_ids is None else jnp.asarray(group_ids, dtype=jnp.int32)
+    per_image_contrast = ids is not None and contrast_mode != "none" and not group_contrast_shared
     (
         expected_zs,
         second_moment_zs,
@@ -281,7 +314,8 @@ def E_M_step_batch_half(
         disc_type_mean,
         disc_type,
         z_prior_precision_diag,
-        group_ids=None if group_ids is None else jnp.asarray(group_ids, dtype=jnp.int32),
+        # With per-image contrasts the statistics stay per image; they are grouped below.
+        group_ids=None if per_image_contrast else ids,
     )
     ## TODO: WHY IS THIS OUTSIDE OF JIT?
     # --- Contrast dispatch (outside JIT) ---
@@ -314,10 +348,13 @@ def E_M_step_batch_half(
         second_moment_czz = result.second_moment_czz
         mean_c = result.mean_c
         marginal_ll_batch = result.marginal_ll
-        if group_ids is not None:
+        if per_image_contrast:
+            expected_zs, mean_cz, mean_c2z, second_moment_czz = _grouped_posterior_given_contrast(
+                H, g, h, mean_c, jnp.asarray(eigenvalues, dtype=H.dtype), ids
+            )
+        elif ids is not None:
             # The statistics were one row per group slot: give each image its group's posterior,
             # and count each group's marginal likelihood once.
-            ids = jnp.asarray(group_ids, dtype=jnp.int32)
             expected_zs, mean_cz, mean_c2z, second_moment_czz, mean_c = (
                 moment[ids] for moment in (expected_zs, mean_cz, mean_c2z, second_moment_czz, mean_c)
             )
@@ -720,6 +757,7 @@ def EM_step_half(
     contrast_mean=1.0,
     contrast_variance=np.inf,
     return_mean_c=False,
+    group_contrast_shared=False,
     masks=None,
     pc_mask_assignment=None,
 ):
@@ -824,6 +862,7 @@ def EM_step_half(
                 contrast_mean=contrast_mean,
                 contrast_variance=contrast_variance,
                 group_ids=group_ids,
+                group_contrast_shared=group_contrast_shared,
             )
             expected_zs.append(np.array(ez_batch))
             second_moment_zs.append(np.array(smz_batch))
@@ -1265,6 +1304,7 @@ def EM(
     contrast_weights=None,
     contrast_mean=1.0,
     contrast_variance=np.inf,
+    group_contrast_shared=False,
     projcov_every=0,
     projcov_start=0,
     refitb_every=0,
@@ -1410,6 +1450,7 @@ def EM(
             contrast_mean=contrast_mean,
             contrast_variance=contrast_variance,
             return_mean_c=True,
+            group_contrast_shared=group_contrast_shared,
             masks=masks,
             pc_mask_assignment=pc_mask_assignment,
         )

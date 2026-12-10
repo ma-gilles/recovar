@@ -1291,6 +1291,8 @@ def _run_ppca_refinement(
             contrast_mode=contrast_mode,
             contrast_grid=contrast_grid,
             contrast_weights=contrast_weights,
+            # Tilt series: one contrast per particle only with --shared_contrast_across_tilts.
+            group_contrast_shared="shared" in str(getattr(options, "contrast", "")),
             projcov_every=projcov_every,
             projcov_start=projcov_start,
             refitb_every=refitb_every,

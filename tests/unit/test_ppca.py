@@ -490,6 +490,25 @@ def _per_image_statistics(d):
     return [np.asarray(x, dtype=np.float64) for x in out[7:13]]  # H, g, h, t, nu, y_norm_sq
 
 
+def _give_images_a_contrast(d, contrasts, rng, noise=0.05):
+    """Replace the images by contrast * projected mean + noise, so that contrast is identifiable."""
+    from recovar.ppca.ppca import _e_step_half_inner
+
+    d["translations"] = np.zeros_like(np.asarray(d["translations"]))
+    out = _e_step_half_inner(
+        jnp.asarray(d["images_half"]), jnp.asarray(d["mean_full"]), jnp.asarray(d["W_half"]), d["CTF_params"],
+        d["rotation_matrices"], d["translations"], d["voxel_size"], d["noise_variance_half"], d["image_shape"],
+        d["volume_shape"], d["ctf_evaluator"], False, "cubic", "linear_interp",
+        jnp.ones(d["basis_size"], dtype=np.float32),
+    )  # fmt: skip
+    whitened_mean = np.asarray(out[4])
+    scale = np.sqrt(np.mean(np.abs(whitened_mean) ** 2))
+    perturbation = rng.normal(size=whitened_mean.shape) + 1j * rng.normal(size=whitened_mean.shape)
+    whitened = np.asarray(contrasts)[:, None] * whitened_mean + noise * scale * perturbation
+    d["images_half"] = (whitened * np.sqrt(np.asarray(d["noise_variance_half"]))).astype(np.complex64)
+    return d
+
+
 def test_E_M_step_batch_half_groups_share_one_latent():
     """Tilt series: the images of one particle share a latent, whose posterior uses the summed statistics."""
     rng = np.random.default_rng(7)
@@ -527,11 +546,14 @@ def test_E_M_step_batch_half_groups_share_one_contrast():
 
     rng = np.random.default_rng(8)
     d = _make_em_step_test_data(rng, grid_size=8, n_images=5, basis_size=2)
+    d = _give_images_a_contrast(d, [0.7, 0.7, 1.3, 1.3, 1.3], rng)
     group_ids = np.array([0, 0, 1, 1, 1], dtype=np.int32)
     nodes, weights = contrast_posterior.make_contrast_quadrature(rule="gauss_legendre", interval=(0.0, 2.0))
     kwargs = dict(contrast_mode="marginalize", contrast_grid=jnp.asarray(nodes), contrast_weights=jnp.asarray(weights))
 
-    _, _, ez, _, _, _, mean_c, marginal_ll, _, _ = _run_e_step_no_stats(d, group_ids=group_ids, **kwargs)
+    _, _, ez, _, _, _, mean_c, marginal_ll, _, _ = _run_e_step_no_stats(
+        d, group_ids=group_ids, group_contrast_shared=True, **kwargs
+    )
 
     stats = _per_image_statistics(d)
     summed = [np.stack([x[group_ids == k].sum(0) for k in range(2)]).astype(np.float32) for x in stats]
@@ -544,6 +566,40 @@ def test_E_M_step_batch_half_groups_share_one_contrast():
     np.testing.assert_allclose(np.asarray(mean_c), np.asarray(reference.mean_c)[group_ids], rtol=2e-3, atol=1e-4)
     np.testing.assert_allclose(np.asarray(ez), np.asarray(reference.mean_z)[group_ids], rtol=2e-3, atol=1e-4)
     np.testing.assert_allclose(float(marginal_ll), float(np.sum(reference.marginal_ll)), rtol=1e-4)
+    np.testing.assert_allclose(np.asarray(mean_c), [0.7, 0.7, 1.3, 1.3, 1.3], atol=0.1)
+
+
+def test_E_M_step_batch_half_groups_with_per_image_contrast():
+    """Tilt series default: each tilt keeps its own contrast, the particle shares the latent."""
+    from recovar.ppca import contrast_posterior
+
+    rng = np.random.default_rng(9)
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=5, basis_size=2)
+    d = _give_images_a_contrast(d, [0.6, 1.4, 0.8, 1.0, 1.2], rng)
+    group_ids = np.array([0, 0, 1, 1, 1], dtype=np.int32)
+    nodes, weights = contrast_posterior.make_contrast_quadrature(rule="gauss_legendre", interval=(0.0, 2.0))
+    kwargs = dict(contrast_mode="marginalize", contrast_grid=jnp.asarray(nodes), contrast_weights=jnp.asarray(weights))
+
+    # Per-image contrasts are those of the ungrouped solve.
+    _, _, _, _, _, _, mean_c_single, marginal_single, _, _ = _run_e_step_no_stats(d, **kwargs)
+    _, _, ez, second_czz, _, _, mean_c, marginal_ll, _, _ = _run_e_step_no_stats(d, group_ids=group_ids, **kwargs)
+    np.testing.assert_allclose(np.asarray(mean_c), np.asarray(mean_c_single), rtol=1e-5)
+    np.testing.assert_allclose(float(marginal_ll), float(marginal_single), rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(mean_c), [0.6, 1.4, 0.8, 1.0, 1.2], atol=0.1)
+
+    # Given those contrasts, the latent posterior is the Gaussian one for the summed statistics.
+    H, g, h, _t, _nu, _y = _per_image_statistics(d)
+    c = np.asarray(mean_c, dtype=np.float64)
+    ez, second_czz = np.asarray(ez, dtype=np.float64), np.asarray(second_czz, dtype=np.float64)
+    for group in range(2):
+        members = np.flatnonzero(group_ids == group)
+        precision = np.eye(2) + sum(c[i] ** 2 * H[i] for i in members)
+        rhs = sum(c[i] * g[i] - c[i] ** 2 * h[i] for i in members)
+        mean = np.linalg.solve(precision, rhs)
+        second = np.linalg.inv(precision) + np.outer(mean, mean)
+        for i in members:
+            np.testing.assert_allclose(ez[i], mean, rtol=2e-3, atol=1e-4)
+            np.testing.assert_allclose(second_czz[i], c[i] ** 2 * second, rtol=2e-3, atol=1e-4)
 
 
 def test_iter_processed_batches_half_groups_tilts_by_particle():
