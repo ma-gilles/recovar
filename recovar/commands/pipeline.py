@@ -573,7 +573,9 @@ def _peek_image_size(particles_file: str, datadir: str = "", strip_prefix=None) 
                         if os.path.exists(full):
                             import mrcfile
 
-                            with mrcfile.open(full, mode="r", header_only=True) as mrc:
+                            # permissive: Warp/cryoDRGN-written stacks can lack the "MAP " id and
+                            # machine stamp, and RECOVAR's own loader reads them.
+                            with mrcfile.open(full, mode="r", header_only=True, permissive=True) as mrc:
                                 return int(mrc.header.ny)
                         break
 
@@ -1292,8 +1294,6 @@ def _run_ppca_refinement(
             contrast_mode=contrast_mode,
             contrast_grid=contrast_grid,
             contrast_weights=contrast_weights,
-            # Tilt series: one contrast per particle only with --shared_contrast_across_tilts.
-            group_contrast_shared="shared" in str(getattr(options, "contrast", "")),
             projcov_every=projcov_every,
             projcov_start=projcov_start,
             refitb_every=refitb_every,

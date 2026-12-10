@@ -674,6 +674,22 @@ def test_run_ppca_refinement_rejects_unsupported_tilt_series_options(monkeypatch
         _tilt_ppca_call(monkeypatch, **overrides)
 
 
+def test_peek_image_size_reads_a_stack_without_the_mrc_map_id(tmp_path):
+    """Sub-tilt stacks written by Warp have an empty MAP id and machine stamp (EMPIAR-10499)."""
+    import mrcfile
+
+    stack = tmp_path / "stack.mrcs"
+    with mrcfile.new(stack) as mrc:
+        mrc.set_data(np.zeros((2, 6, 6), dtype=np.float32))
+    raw = bytearray(stack.read_bytes())
+    raw[208:216] = bytes(8)  # MAP id (words 53) and machine stamp (word 54)
+    stack.write_bytes(bytes(raw))
+    star = tmp_path / "particles.star"
+    star.write_text("data_\n\nloop_\n_rlnImageName #1\n000001@stack.mrcs\n000002@stack.mrcs\n")
+
+    assert pipeline_cmd._peek_image_size(str(star)) == 6
+
+
 def test_standard_pipeline_passes_gpu_limit_to_predownsample(monkeypatch, tmp_path):
     captured = {}
 
