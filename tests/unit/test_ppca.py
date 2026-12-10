@@ -642,6 +642,174 @@ def test_em_return_posterior_info_exposes_mean_c(monkeypatch):
     np.testing.assert_allclose(posterior_info["mean_c"], np.array([1.3], dtype=np.float32))
 
 
+def test_shell_averaged_loading_covariance_is_the_inverse_precision_times_the_support_fraction():
+    import recovar.core.fourier_transform_utils as ftu
+    from recovar.ppca import ppca as ppca_impl
+
+    volume_shape, image_shape, q = (8, 8, 8), (8, 8), 2
+    half_volume_size = int(np.prod(ftu.volume_shape_to_half_volume_shape(volume_shape)))
+    # Precision 3 I from the data (upper triangle packed as (0,0), (0,1), (1,1)) plus 1 from the prior.
+    lhs_tri = jnp.asarray(np.tile(np.array([3.0, 0.0, 3.0], dtype=np.float32), (half_volume_size, 1)))
+    reg = jnp.ones((half_volume_size, q), dtype=np.float32)
+
+    cov = ppca_impl._shell_averaged_loading_covariance(
+        lhs_tri, reg, volume_shape, image_shape, q, np.array([0.25, 1.0])
+    )
+
+    assert cov.shape == (ppca_impl._n_loading_covariance_shells(image_shape), q, q)
+    expected = np.diag([0.25, 1.0]) / 4.0
+    np.testing.assert_allclose(np.asarray(cov), np.tile(expected, (cov.shape[0], 1, 1)), rtol=1e-6, atol=1e-7)
+
+
+def test_support_fraction_per_component_follows_the_mask_assignment():
+    from recovar.ppca import ppca as ppca_impl
+
+    whole = np.ones((4, 4, 4), dtype=np.float32)
+    half = whole.copy()
+    half[2:] = 0.0
+    np.testing.assert_allclose(ppca_impl._support_fraction_per_component(half, None, None, 3), [0.5, 0.5, 0.5])
+    fractions = ppca_impl._support_fraction_per_component(whole, np.stack([whole, half]), np.array([0, 1, 1]), 3)
+    np.testing.assert_allclose(fractions, [1.0, 0.5, 0.5])
+
+
+def test_loading_covariance_latent_precision_weights_each_shell_by_the_ctf_power():
+    from recovar.ppca import ppca as ppca_impl
+
+    image_shape = (8, 8)
+    n_half_pixels = 8 * 5
+    n_shells = ppca_impl._n_loading_covariance_shells(image_shape)
+    block = np.array([[2.0, 1.0], [1.0, 3.0]], dtype=np.float32)
+    ctf_squared = np.ones((2, n_half_pixels), dtype=np.float32)
+    ctf_squared[1] *= 0.5
+
+    # The same covariance in every shell: the sum of CTF^2 over the full image multiplies it.
+    everywhere = jnp.asarray(np.tile(block, (n_shells, 1, 1)))
+    added = np.asarray(
+        ppca_impl._loading_covariance_latent_precision(jnp.asarray(ctf_squared), everywhere, image_shape)
+    )
+    np.testing.assert_allclose(added[0], 64.0 * block, rtol=1e-6)
+    np.testing.assert_allclose(added[1], 32.0 * block, rtol=1e-6)
+
+    # Covariance only at zero frequency: one pixel contributes.
+    origin_only = np.zeros((n_shells, 2, 2), dtype=np.float32)
+    origin_only[0] = block
+    added = np.asarray(
+        ppca_impl._loading_covariance_latent_precision(jnp.asarray(ctf_squared), jnp.asarray(origin_only), image_shape)
+    )
+    np.testing.assert_allclose(added[0], block, rtol=1e-6)
+    np.testing.assert_allclose(added[1], 0.5 * block, rtol=1e-6)
+
+
+def test_E_M_step_batch_half_adds_the_loading_covariance_to_the_latent_precision():
+    """With zero mean loadings the latent posterior is N(0, (I + added precision)^-1)."""
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(57)
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=3, basis_size=2)
+    q = 2
+    tri_sz = ppca_impl._tri_size(q)
+    n_shells = ppca_impl._n_loading_covariance_shells(d["image_shape"])
+    cov_shell = jnp.asarray(
+        np.tile(np.array([[0.1, 0.025], [0.025, 0.05]], dtype=np.float32), (n_shells, 1, 1))
+        * np.linspace(1.0, 0.2, n_shells, dtype=np.float32)[:, None, None]
+    )
+    moments = {}
+    out = ppca_impl.E_M_step_batch_half(
+        d["images_half"],
+        jnp.zeros((d["half_volume_size"], tri_sz), dtype=np.float32),
+        jnp.zeros((d["half_volume_size"], q), dtype=np.complex64),
+        d["mean_full"],
+        jnp.zeros_like(d["W_half"]),
+        d["CTF_params"],
+        d["rotation_matrices"],
+        d["translations"],
+        d["image_shape"],
+        d["volume_shape"],
+        d["grid_size"],
+        d["voxel_size"],
+        d["noise_variance_half"],
+        d["ctf_evaluator"],
+        compute_ll=False,
+        compute_stats=False,
+        loading_cov_shell=cov_shell,
+        moments_out=moments,
+    )
+
+    ctf_squared = (
+        d["ctf_evaluator"](d["CTF_params"], d["image_shape"], d["voxel_size"], half_image=True) ** 2
+        / d["noise_variance_half"]
+    )
+    added = np.asarray(ppca_impl._loading_covariance_latent_precision(ctf_squared, cov_shell, d["image_shape"]))
+    assert np.all(np.trace(added, axis1=1, axis2=2) > 0.1)
+    np.testing.assert_allclose(np.asarray(out[2]), 0.0, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(out[3]).real, np.linalg.inv(np.eye(q)[None] + added), rtol=1e-4)
+    # No contrast model: E[c^2 | y] = 1.
+    np.testing.assert_array_equal(np.asarray(moments["second_moment_c"]), 1.0)
+
+
+def test_em_loading_uncertainty_learns_the_contrast_prior_and_does_not_rescale(monkeypatch):
+    from recovar.ppca import ppca as ppca_impl
+
+    halfset_stub = SimpleNamespace(volume_shape=(2, 2, 2), volume_size=8, grid_size=2)
+    fake_dataset = SimpleNamespace(
+        volume_shape=(2, 2, 2),
+        volume_size=8,
+        grid_size=2,
+        image_shape=(2, 2),
+        materialize_halfset_datasets=lambda: [halfset_stub, halfset_stub],
+    )
+    cov_shell = jnp.full((4, 2, 2), 0.5, dtype=jnp.float32)
+    calls = []
+
+    def _fake_em_step_half(*_args, **kwargs):
+        calls.append(
+            {k: kwargs[k] for k in ("contrast_mode", "contrast_mean", "contrast_variance", "loading_cov_shell")}
+        )
+        # E[c | y] = 1.3 and E[c^2 | y] = 1.73 for the one image: E[(c - 1)^2 | y] = 0.13.
+        kwargs["extras_out"]["second_moment_c"] = np.array([1.73], dtype=np.float32)
+        kwargs["extras_out"]["loading_cov_shell"] = cov_shell
+        return (
+            np.ones((8, 2), dtype=np.complex64),
+            np.array([[1.0, 2.0]], dtype=np.float32),
+            np.array([np.eye(2, dtype=np.float32) * 3.0]),
+            np.array([1.0, 2.0], dtype=np.float32),
+            np.array([0.1, 0.2], dtype=np.float32),
+            10.0,
+            8.0,
+            2.0,
+            np.array([1.3], dtype=np.float32),
+            5.0,
+            np.zeros(4, dtype=np.float32),
+            1,
+        )
+
+    monkeypatch.setattr(ppca_impl, "EM_step_half", _fake_em_step_half)
+    _, _, W, _, _, iteration_data, _ = ppca_impl.EM(
+        fake_dataset,
+        np.zeros(8, dtype=np.complex64),
+        np.ones((8, 2), dtype=np.float32),
+        np.ones((8, 2), dtype=np.float32),
+        EM_iter=5,
+        return_iteration_data=True,
+        return_posterior_info=True,
+        contrast_mode="marginalize",
+        loading_uncertainty=True,
+    )
+
+    # The first E-step has no covariance yet; every later one gets the previous M-step's.
+    assert calls[0]["loading_cov_shell"] is None
+    assert all(call["loading_cov_shell"] is cov_shell for call in calls[1:])
+    # Contrast starts after the warm-up (iteration 3) with the flat prior; the next iteration uses
+    # the prior N(1, 0.13) learned from the posterior moments.
+    assert [call["contrast_mode"] for call in calls] == ["none"] * 3 + ["marginalize"] * 2
+    assert not np.isfinite(calls[3]["contrast_variance"])
+    assert calls[4]["contrast_mean"] == 1.0
+    np.testing.assert_allclose(calls[4]["contrast_variance"], 0.13, rtol=1e-5)
+    np.testing.assert_allclose(iteration_data[-1]["contrast_prior_std"], 0.13**0.5, rtol=1e-5)
+    # The loadings are not multiplied by the mean contrast.
+    np.testing.assert_allclose(np.abs(np.asarray(W)), 1.0, atol=1e-5)
+
+
 # ---------------------------------------------------------------------------
 # GPU tests – verify CPU/GPU numerical equivalence
 # ---------------------------------------------------------------------------
@@ -676,4 +844,3 @@ def test_em_batch_size_keeps_the_per_image_backprojection_index_in_32_bits(box, 
     assert batch == min(200, max_images_per_image_backproject(half_volume_size))
     # One more image than the limit would overflow.
     assert half_volume_size * (max_images_per_image_backproject(half_volume_size) + 1) >= 2**31
-

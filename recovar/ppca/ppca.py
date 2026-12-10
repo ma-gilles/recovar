@@ -202,12 +202,20 @@ def E_M_step_batch_half(
     eigenvalues=None,
     contrast_mean=1.0,
     contrast_variance=np.inf,
+    loading_cov_shell=None,
+    moments_out=None,
 ):
     """Half-spectrum, upper-triangular-LHS variant of :func:`E_M_step_batch`.
 
     E-step is JIT'd. LHS backprojection uses the fused CUDA kernel.
     When contrast_mode != "none", uses contrast-weighted moments:
       LHS += CTF² ⊗ E[c²zz^T],  RHS += CTF·y·E[cz]^T - CTF·Aμ·E[c²z]^T
+
+    ``loading_cov_shell`` ``(n_shells, q, q)``: shell-averaged posterior covariance of the
+    loadings. When given, the E-step is variational: the latent precision is averaged over the
+    posterior of W (:func:`_loading_covariance_latent_precision`).
+
+    ``moments_out``: optional dict; receives ``second_moment_c`` (``E[c^2 | y]`` per image).
     """
     basis_size = W_half.shape[1]
     tri_i, tri_j = np.triu_indices(basis_size)
@@ -254,6 +262,12 @@ def E_M_step_batch_half(
         disc_type,
         z_prior_precision_diag,
     )
+    if loading_cov_shell is not None:
+        H = H + _loading_covariance_latent_precision(ctf_squared_half, loading_cov_shell, image_shape).astype(H.dtype)
+        if contrast_mode == "none":
+            M_inv = jnp.linalg.inv(H + jnp.diag(z_prior_precision_diag)[None])
+            expected_zs = jnp.einsum("bkl,bl->bk", M_inv, g - h)
+            second_moment_zs = M_inv + linalg.broadcast_outer(expected_zs, jnp.conj(expected_zs))
     ## TODO: WHY IS THIS OUTSIDE OF JIT?
     # --- Contrast dispatch (outside JIT) ---
     marginal_ll_batch = None
@@ -262,6 +276,7 @@ def E_M_step_batch_half(
         mean_c2z = expected_zs
         second_moment_czz = second_moment_zs
         mean_c = jnp.ones(expected_zs.shape[0])
+        second_moment_c = mean_c
     else:
         if eigenvalues is None:
             eigenvalues = jnp.ones(basis_size)
@@ -285,7 +300,10 @@ def E_M_step_batch_half(
         mean_c2z = result.mean_c2z
         second_moment_czz = result.second_moment_czz
         mean_c = result.mean_c
+        second_moment_c = result.second_moment_c
         marginal_ll_batch = result.marginal_ll
+    if moments_out is not None:
+        moments_out["second_moment_c"] = second_moment_c
 
     # --- backprojection ---
     if compute_stats:
@@ -628,6 +646,74 @@ def _pcg_hard_mstep(
     return scatter(Z_flat).astype(jnp.float32)
 
 
+def _support_fraction_per_component(mask, masks, pc_mask_assignment, basis_size):
+    """Fraction of the box inside the support of each component (its own mask under multi-mask)."""
+    if masks is not None and pc_mask_assignment is not None:
+        inside = np.asarray(masks).reshape(len(masks), -1) > 0.5
+        return np.asarray([inside[int(a)].mean() for a in np.asarray(pc_mask_assignment)], dtype=np.float64)
+    return np.full(basis_size, float((np.asarray(mask).reshape(-1) > 0.5).mean()))
+
+
+def _n_loading_covariance_shells(image_shape):
+    """Number of integer Fourier radii an image pixel can have (image corners included)."""
+    return int(np.ceil(np.sqrt(2.0) * max(image_shape) / 2)) + 2
+
+
+def _shell_averaged_loading_covariance(lhs_tri, reg_diag, volume_shape, image_shape, basis_size, support_fraction):
+    """Shell average of the posterior covariance of the loadings given the latent moments.
+
+    Given the latent moments, the M-step objective is quadratic in W with precision
+    ``A(xi) + Lambda(xi)`` per Fourier voxel (``A = sum_i CTF_i^2 / sigma^2 E[c^2 z z^T]``,
+    ``Lambda = 1 / prior variance``), so ``Cov(W(xi)) = (A + Lambda)^-1`` for an unconstrained W.
+    A component restricted to a support that fills a fraction f of the box keeps a fraction f of
+    that variance in each Fourier voxel. See docs/math/ppca_loading_uncertainty.md.
+
+    Returns ``(n_shells, q, q)``; shell index = rounded Fourier radius in voxels.
+    """
+    n_shells = _n_loading_covariance_shells(image_shape)
+    radius = ftu.full_volume_to_half_volume(
+        ftu.get_grid_of_radial_distances(volume_shape).astype(jnp.float32).reshape(1, -1), volume_shape
+    ).reshape(-1)
+    radius = jnp.clip(jnp.round(radius.real).astype(jnp.int32), 0, n_shells - 1)
+    total = jnp.zeros((n_shells, basis_size, basis_size), dtype=jnp.float32)
+    count = jnp.zeros((n_shells,), dtype=jnp.float32)
+    diagonal = jnp.arange(basis_size)
+    for i0 in range(0, lhs_tri.shape[0], _MSTEP_CHUNK):
+        i1 = min(i0 + _MSTEP_CHUNK, lhs_tri.shape[0])
+        precision = unpack_tri_to_full(jnp.asarray(lhs_tri[i0:i1]), basis_size)
+        if precision.ndim == 2:
+            precision = precision[:, :, None]
+        precision = precision.at[:, diagonal, diagonal].add(reg_diag[i0:i1])
+        total = total.at[radius[i0:i1]].add(jnp.linalg.inv(precision))
+        count = count.at[radius[i0:i1]].add(1.0)
+    fraction = np.asarray(support_fraction, dtype=np.float64)
+    scale = jnp.asarray(np.sqrt(fraction[:, None] * fraction[None, :]), dtype=jnp.float32)
+    return scale[None] * total / jnp.maximum(count, 1.0)[:, None, None]
+
+
+def _loading_covariance_latent_precision(ctf_squared_half, loading_cov_shell, image_shape):
+    """Latent precision contributed by the uncertainty of the loadings.
+
+    ``E_q(W)[W^T P_i^T C_i^2 P_i W] / sigma^2 = H_i(E[W]) + sum_p C_i(p)^2 / sigma^2(p) Cov(W)(R_i p)``.
+    With a shell-averaged ``Cov(W)`` the second term does not depend on the pose.
+
+    ``ctf_squared_half`` is ``(B, n_half_pixels)``, already divided by the noise variance.
+    Returns ``(B, q, q)``.
+    """
+    n_shells = loading_cov_shell.shape[0]
+    basis_size = loading_cov_shell.shape[-1]
+    w_1d = linalg.half_spectrum_last_axis_weights(image_shape[1])
+    rfft_w = jnp.tile(w_1d, (image_shape[0], 1)).reshape(-1)
+    radius = ftu.full_image_to_half_image(
+        ftu.get_grid_of_radial_distances(image_shape).astype(jnp.float32).reshape(1, -1), image_shape
+    ).reshape(-1)
+    radius = jnp.clip(jnp.round(radius.real).astype(jnp.int32), 0, n_shells - 1)
+    dtype = loading_cov_shell.dtype
+    one_hot = jax.nn.one_hot(radius, n_shells, dtype=dtype)
+    radial_weight = (ctf_squared_half.real.astype(dtype) * rfft_w[None, :].astype(dtype)) @ one_hot
+    return (radial_weight @ loading_cov_shell.reshape(n_shells, -1)).reshape(-1, basis_size, basis_size)
+
+
 def _iter_processed_batches_half(experiment_dataset, batch_size):
     """Yield processed half-spectrum images, CTF parameters, poses and image indices.
 
@@ -680,8 +766,16 @@ def EM_step_half(
     return_mean_c=False,
     masks=None,
     pc_mask_assignment=None,
+    loading_cov_shell=None,
+    extras_out=None,
 ):
     """Half-spectrum EM step for L2-regularized PPCA.
+
+    ``loading_cov_shell``: shell-averaged posterior covariance of the loadings from the previous
+    M-step; makes the E-step variational (see :func:`E_M_step_batch_half`).
+    ``extras_out``: optional dict; receives ``second_moment_c`` (``E[c^2 | y]`` per image, in the
+    order of the returned posteriors) and ``loading_cov_shell`` (the covariance implied by this
+    step's latent moments, for the next E-step).
 
     Parameters
     ----------
@@ -732,6 +826,7 @@ def EM_step_half(
     expected_zs = []
     second_moment_zs = []
     mean_cs = []
+    second_moment_cs = []
     residual_power_sum = None
     n_images_total = 0
 
@@ -740,6 +835,7 @@ def EM_step_half(
             ds, batch_size
         ):
             noise_variance_half = ds.noise.get_half(batch_image_ind)
+            _moments = {}
             (
                 lhs_summed,
                 rhs_summed,
@@ -776,7 +872,10 @@ def EM_step_half(
                 eigenvalues=eigenvalues,
                 contrast_mean=contrast_mean,
                 contrast_variance=contrast_variance,
+                loading_cov_shell=loading_cov_shell,
+                moments_out=_moments,
             )
+            second_moment_cs.append(np.array(_moments["second_moment_c"]))
             expected_zs.append(np.array(ez_batch))
             second_moment_zs.append(np.array(smz_batch))
             if residual_power_sum is None:
@@ -833,6 +932,17 @@ def EM_step_half(
     )
     # (q, D, D, D) real → (half_vol, q) half-Fourier
     W = ftu.get_dft3_real(W_real).reshape(basis_size, -1).T
+
+    if extras_out is not None:
+        extras_out["second_moment_c"] = np.concatenate(second_moment_cs, axis=0)
+        extras_out["loading_cov_shell"] = _shell_averaged_loading_covariance(
+            lhs_summed,
+            reg_half,
+            volume_shape,
+            ref.image_shape,
+            basis_size,
+            _support_fraction_per_component(mask, masks, pc_mask_assignment, basis_size),
+        )
 
     if jnp.any(jnp.isnan(W)):
         # Say where the non-finite values first appear: the accumulated statistics, the
@@ -1229,6 +1339,7 @@ def EM(
     pc_mask_assignment=None,
     update_noise=False,
     noise_update_ema=0.5,
+    loading_uncertainty=False,
 ):
     """Run EM for L2-regularized PPCA.
 
@@ -1247,6 +1358,12 @@ def EM(
         dilated_volume_mask: Mask passed to ``pca_by_projected_covariance``.
         pcg_maxiter: Max CG iterations in the M-step PCG solve.
         soft_penalty_lam: If >0, use soft mask penalty λ||(1-mask)*W||² in PCG M-step.
+        loading_uncertainty: If True, the E-step is variational: the latent precision is averaged
+            over the posterior of the loadings (shell-averaged covariance from the previous
+            M-step), and the contrast prior is N(1, s2) with s2 re-estimated every iteration
+            (``s2 = mean E[(c - 1)^2 | y]``) in place of the ``W *= mean(E[c])`` step. The W prior
+            otherwise shrinks the scale of every component, the latents inflate to compensate
+            and the contrast drifts above one. See docs/math/ppca_loading_uncertainty.md.
 
         projcov_every: int, default 0. Run projected covariance after every
             Nth EM iteration. ``0`` = never (plain PPCA). ``1`` = every iter
@@ -1318,12 +1435,14 @@ def EM(
     vs = volume_shape
     half_vs = ftu.volume_shape_to_half_volume_shape(vs)
 
+    loading_cov_shell = None
     for iter_i in range(EM_iter):
         # Contrast warmup: skip contrast for first few iters when random W
         # makes H >> I and causes contrast to collapse to the grid boundary.
         contrast_warmup = 3
         _contrast_mode = contrast_mode if iter_i >= contrast_warmup else "none"
 
+        _step_extras = {}
         (
             W,
             expected_zs,
@@ -1359,8 +1478,14 @@ def EM(
             return_mean_c=True,
             masks=masks,
             pc_mask_assignment=pc_mask_assignment,
+            loading_cov_shell=loading_cov_shell,
+            extras_out=_step_extras if loading_uncertainty else None,
         )
         posterior_info = {"mean_c": np.asarray(mean_c, dtype=np.float32)}
+        if loading_uncertainty:
+            loading_cov_shell = _step_extras["loading_cov_shell"]
+            if not bool(jnp.all(jnp.isfinite(loading_cov_shell))):
+                raise ValueError("non-finite posterior covariance of the loadings")
 
         # ── Contrast renormalization ──────────────────────────────────────
         # W and c are not jointly identifiable: if E[c] drifts to c_bar,
@@ -1368,7 +1493,13 @@ def EM(
         # feedback loop inflates contrast estimates and deflates eigenvalues.
         # Fix: after each M-step, absorb the mean contrast into W so that
         # the next E-step sees the correctly-scaled model and E[c] ≈ 1.
-        if _contrast_mode != "none":
+        if _contrast_mode != "none" and loading_uncertainty:
+            # M-step of the contrast prior N(1, s2): s2 = mean E[(c - 1)^2 | y].
+            c_bar = float(np.mean(mean_c))
+            contrast_mean = 1.0
+            contrast_variance = max(float(np.mean(_step_extras["second_moment_c"])) - 2.0 * c_bar + 1.0, 1e-4)
+            logger.info("  iter %d: E[c]=%.4f, contrast prior std set to %.4f", iter_i, c_bar, contrast_variance**0.5)
+        elif _contrast_mode != "none":
             c_bar = float(np.mean(mean_c))
             if abs(c_bar - 1.0) > 1e-3:
                 W = W * c_bar
@@ -1582,6 +1713,7 @@ def EM(
             "norm_E_mean_outer_minus_I": float(np.linalg.norm(E_mean_outer - np.eye(q))),
             "mean_c_bar": _mean_c_bar,
             "std_c": float(np.std(mean_c)) if _contrast_mode != "none" else 0.0,
+            "contrast_prior_std": float(contrast_variance**0.5) if np.isfinite(contrast_variance) else float("inf"),
         }
         iteration_data.append(iter_info)
 

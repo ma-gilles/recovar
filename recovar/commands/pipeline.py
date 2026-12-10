@@ -486,6 +486,18 @@ def add_args(parser: argparse.ArgumentParser):
         ),
     )
     adv.add_argument(
+        "--ppca-loading-uncertainty",
+        dest="ppca_loading_uncertainty",
+        action="store_true",
+        help=(
+            "Variational E-step for the PPCA fit: average the latent precision over the "
+            "posterior of the loadings, and learn the std of the contrast prior N(1, s2) "
+            "instead of rescaling the loadings by the mean contrast. Keeps the latent scale "
+            "consistent with its prior, which removes most of the upward bias of the "
+            "estimated contrast. Best combined with --ppca-embed-use-em-contrasts."
+        ),
+    )
+    adv.add_argument(
         "--ppca-update-noise",
         dest="ppca_update_noise",
         action="store_true",
@@ -1208,7 +1220,9 @@ def _run_ppca_refinement(
         # particle grouping of the tilts.
         if resolution_option != "auto":
             raise ValueError("--ppca-downsample-resolution with an explicit resolution does not support --tilt-series")
-        logger.info("PPCA: tilt series are fitted at the pipeline box; the automatic fitting resolution is not applied.")
+        logger.info(
+            "PPCA: tilt series are fitted at the pipeline box; the automatic fitting resolution is not applied."
+        )
         target_resolution = None
     target_size = ppca_downsample.fitting_box_size(source_size, dataset.voxel_size, target_resolution)
     fitting_voxel_size = float(dataset.voxel_size) * source_size / target_size
@@ -1290,6 +1304,7 @@ def _run_ppca_refinement(
             masks=np.asarray(fit_masks, dtype=np.float32) if len(fit_masks) > 1 else None,
             pc_mask_assignment=ppca_pc_mask_assignment,
             update_noise=ppca_update_noise,
+            loading_uncertainty=bool(getattr(args, "ppca_loading_uncertainty", False)),
         )
 
     if target_size < source_size:
