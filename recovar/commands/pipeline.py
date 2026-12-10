@@ -1094,6 +1094,11 @@ def _build_ppca_embedding_outputs(expected_zs, second_moment_zs, mean_c, basis_s
 
     ``basis_size`` is the number of fitted components; the dictionaries are keyed by ``latent_size``
     (default ``basis_size``), the dimension left once complement-mask components are dropped.
+
+    The third and fourth dictionaries hold the per-image posterior *precision* (inverse covariance)
+    of the coordinates, the quantity :func:`recovar.heterogeneity.embedding.get_per_image_embedding`
+    returns and that ``compute_state``, ``analyze`` and the density estimators read from
+    ``latent_precision``.
     """
     latent_size = basis_size if latent_size is None else latent_size
     coords, covariances = _rescale_ppca_posteriors(
@@ -1101,15 +1106,19 @@ def _build_ppca_embedding_outputs(expected_zs, second_moment_zs, mean_c, basis_s
         np.asarray(second_moment_zs)[:, :basis_size, :basis_size],
         np.asarray(eigenvalues)[:basis_size],
     )
+    precisions = np.linalg.inv(covariances.astype(np.float64))
+    precisions = (0.5 * (precisions + np.swapaxes(precisions, -1, -2))).astype(np.float32)
+    if not np.all(np.isfinite(precisions)):
+        raise ValueError("non-finite posterior precision of the PPCA latents")
     contrasts = np.asarray(mean_c, dtype=np.float32)
     latent_coords = {latent_size: coords}
-    latent_covariances = {latent_size: covariances}
+    latent_precision = {latent_size: precisions}
     contrast_dict = {latent_size: contrasts}
     return (
         latent_coords,
         dict(latent_coords),
-        latent_covariances,
-        dict(latent_covariances),
+        latent_precision,
+        dict(latent_precision),
         contrast_dict,
         dict(contrast_dict),
     )

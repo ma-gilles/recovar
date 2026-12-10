@@ -335,6 +335,33 @@ def test_rescale_ppca_posteriors_matches_covariance_space_formula():
     np.testing.assert_allclose(covariances, expected_cov)
 
 
+def test_build_ppca_embedding_outputs_stores_the_posterior_precision():
+    # Downstream consumers (compute_state, analyze, density) read ``latent_precision`` as the
+    # inverse covariance, the convention of embedding.get_per_image_embedding.
+    expected_zs = np.array([[1.0, 2.0], [0.5, -1.0]], dtype=np.float32)
+    second_moment_zs = np.array(
+        [
+            [[2.0, 2.5], [2.5, 6.0]],
+            [[1.0, -0.5], [-0.5, 3.0]],
+        ],
+        dtype=np.float32,
+    )
+    eigenvalues = np.array([9.0, 4.0], dtype=np.float32)
+    mean_c = np.array([1.1, 0.9], dtype=np.float32)
+
+    coords, coords_noreg, precision, precision_noreg, contrasts, contrasts_noreg = (
+        pipeline_cmd._build_ppca_embedding_outputs(expected_zs, second_moment_zs, mean_c, 2, eigenvalues=eigenvalues)
+    )
+
+    expected_coords, covariances = pipeline_cmd._rescale_ppca_posteriors(expected_zs, second_moment_zs, eigenvalues)
+    np.testing.assert_allclose(coords[2], expected_coords)
+    np.testing.assert_allclose(coords_noreg[2], expected_coords)
+    for stored in (precision[2], precision_noreg[2]):
+        np.testing.assert_allclose(stored @ covariances, np.broadcast_to(np.eye(2), (2, 2, 2)), atol=1e-5)
+    np.testing.assert_allclose(contrasts[2], mean_c)
+    np.testing.assert_allclose(contrasts_noreg[2], mean_c)
+
+
 def test_run_ppca_refinement_uses_hybrid_shell_prior(monkeypatch):
     fake_dataset = SimpleNamespace(volume_shape=(2, 2, 2), volume_size=8, grid_size=2, voxel_size=1.0)
     means = SimpleNamespace(combined=np.zeros(8, dtype=np.complex64))
@@ -600,11 +627,17 @@ def _tilt_ppca_call(monkeypatch, **arg_overrides):
     )
     monkeypatch.setattr(pipeline_cmd.ppca_module, "EM", _fake_em)
     monkeypatch.setattr(
-        pipeline_cmd, "_compute_embeddings", lambda *a, **k: tuple({2: np.zeros((1, 2), dtype=np.float32)} for _ in range(6))
+        pipeline_cmd,
+        "_compute_embeddings",
+        lambda *a, **k: tuple({2: np.zeros((1, 2), dtype=np.float32)} for _ in range(6)),
     )
     # A measurable resolution would shrink the fitting box for single-particle data.
     monkeypatch.setattr(pipeline_cmd.ppca_downsample, "masked_mean_resolution", lambda *a, **k: 8.0)
-    monkeypatch.setattr(pipeline_cmd.ppca_downsample, "fitting_box_size", lambda size, voxel, resolution: size if resolution is None else 1)
+    monkeypatch.setattr(
+        pipeline_cmd.ppca_downsample,
+        "fitting_box_size",
+        lambda size, voxel, resolution: size if resolution is None else 1,
+    )
 
     def _no_downsample(*a, **k):
         raise AssertionError("tilt series must be fitted at the pipeline box")
