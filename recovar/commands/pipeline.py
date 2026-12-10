@@ -501,10 +501,10 @@ def add_args(parser: argparse.ArgumentParser):
         type=str,
         default=None,
         help=(
-            "Comma-separated list of how many PCs to assign to each mask. "
-            "E.g. '5,5' assigns PCs 0-4 to mask 0 and PCs 5-9 to mask 1. "
-            "Requires --use-complement-mask or multiple masks. "
-            "If omitted, PCs are split evenly across masks."
+            "With --use-complement-mask: components fitted per mask, complement first, focus last. "
+            "The last entry must equal --ppca-zdim (the size of the written embedding); the first is "
+            "the number of extra components confined to the complement, which are dropped from the "
+            "outputs after embedding. E.g. '20,10' with --ppca-zdim 10. Default: 20 for the complement."
         ),
     )
     adv.add_argument(
@@ -985,6 +985,34 @@ def _resolve_ppca_zdim(args):
     return basis_size
 
 
+def _resolve_ppca_pcs_per_mask(args, n_masks, latent_size, default_rest):
+    """Return the number of PPCA components confined to each mask, complement first.
+
+    ``--ppca-zdim`` is the dimension of the embedding the pipeline writes, i.e. the number of
+    components in the last (focus) mask. With ``--use-complement-mask`` the fit carries extra
+    components confined to the complement, which are dropped from the outputs after embedding,
+    exactly as the covariance path does with its ``zdim_for_rest`` components.
+    """
+    if n_masks == 1:
+        return [latent_size]
+    text = getattr(args, "ppca_pcs_per_mask", None)
+    if text is None:
+        return [default_rest] * (n_masks - 1) + [latent_size]
+    counts = [int(x) for x in text.split(",")]
+    if len(counts) != n_masks:
+        raise ValueError(f"--ppca-pcs-per-mask has {len(counts)} entries but there are {n_masks} masks")
+    if min(counts) <= 0:
+        raise ValueError(f"--ppca-pcs-per-mask entries must be positive, got {text}")
+    if counts[-1] != latent_size:
+        raise ValueError(
+            f"--ppca-pcs-per-mask must end with the focus latent size --ppca-zdim ({latent_size}), got {text}; "
+            "the earlier entries are the extra components fitted in the complement mask"
+        )
+    if len(set(counts[:-1])) != 1:
+        raise ValueError(f"--ppca-pcs-per-mask must give every complement mask the same count, got {text}")
+    return counts
+
+
 def _configure_ppca_single_zdim(args, options):
     """Force pipeline metadata/options into the single-zdim PPCA contract."""
     basis_size = _resolve_ppca_zdim(args)
@@ -1047,17 +1075,22 @@ def _rescale_ppca_posteriors(expected_zs, second_moment_zs, eigenvalues):
     return np.asarray(mean_x.real, dtype=np.float32), np.asarray(cov_x.real, dtype=np.float32)
 
 
-def _build_ppca_embedding_outputs(expected_zs, second_moment_zs, eigenvalues, mean_c, basis_size):
-    """Build PipelineOutput-compatible embedding dictionaries from PPCA posteriors."""
+def _build_ppca_embedding_outputs(expected_zs, second_moment_zs, eigenvalues, mean_c, basis_size, latent_size=None):
+    """Build PipelineOutput-compatible embedding dictionaries from PPCA posteriors.
+
+    ``basis_size`` is the number of fitted components; the dictionaries are keyed by ``latent_size``
+    (default ``basis_size``), the dimension left once complement-mask components are dropped.
+    """
+    latent_size = basis_size if latent_size is None else latent_size
     coords, covariances = _rescale_ppca_posteriors(
         np.asarray(expected_zs)[:, :basis_size],
         np.asarray(second_moment_zs)[:, :basis_size, :basis_size],
         np.asarray(eigenvalues)[:basis_size],
     )
     contrasts = np.asarray(mean_c, dtype=np.float32)
-    latent_coords = {basis_size: coords}
-    latent_covariances = {basis_size: covariances}
-    contrast_dict = {basis_size: contrasts}
+    latent_coords = {latent_size: coords}
+    latent_covariances = {latent_size: covariances}
+    contrast_dict = {latent_size: contrasts}
     return (
         latent_coords,
         dict(latent_coords),
@@ -1074,6 +1107,38 @@ def _as_pipeline_basis_dtype(arr):
     return arr.astype(np.complex64 if np.iscomplexobj(arr) else np.float32)
 
 
+def _knock_out_mean_from_ppca_basis(u_full, eigenvalues, means, masks, pcs_per_mask, volume_shape, args, vol_batch_size):
+    """Project the mean volume out of the PPCA components before contrast is estimated.
+
+    A per-image contrast c scales the whole image, c * P(mean + U z). A component with weight
+    along the mean makes c and that component's coordinate interchangeable, so the embedding
+    cannot separate them (paper S3.2). The covariance path removes the mean direction in
+    ``principal_components.estimate_principal_components`` (``contrast_qr``); PPCA must do the
+    same. Each mask's block of components is treated separately so that blocks stay confined
+    to their own mask.
+    """
+    mean_used = (
+        (means.corrected0reg + means.corrected1reg) / 2 if args.use_reg_mean_in_contrast else means.combined
+    )
+    u_out = np.array(u_full)
+    s_out = np.array(eigenvalues)
+    start = 0
+    for mask, n_pcs in zip(masks, pcs_per_mask):
+        cols = slice(start, start + n_pcs)
+        u_out[:, cols], s_out[cols] = principal_components.knock_out_mean_component_2(
+            u_full[:, cols],
+            np.asarray(eigenvalues)[cols],
+            mean_used,
+            np.asarray(mask, dtype=np.float32),
+            volume_shape,
+            vol_batch_size,
+            False,
+            True,
+        )
+        start += n_pcs
+    return u_out, s_out
+
+
 def _run_ppca_refinement(
     dataset,
     means,
@@ -1087,6 +1152,7 @@ def _run_ppca_refinement(
     zdim_for_rest,
     *,
     solvent_mask,
+    vol_batch_size=None,
 ):
     """Run PPCA EM and return pipeline-compatible arrays.
 
@@ -1101,30 +1167,22 @@ def _run_ppca_refinement(
     * the ``"postprocess"`` / ``"embedding_source"`` info tags written into
       ``ppca_info`` for downstream provenance.
     """
-    basis_size = int(np.max(options.zs_dim_to_test))
-    if basis_size <= 0:
-        raise ValueError(f"PPCA basis size must be positive, got {basis_size}")
+    latent_size = int(np.max(options.zs_dim_to_test))
+    if latent_size <= 0:
+        raise ValueError(f"PPCA basis size must be positive, got {latent_size}")
+    # Components fitted: the focus latent size plus zdim_for_rest per complement mask.
+    pcs_per_mask = [zdim_for_rest] * (len(focus_masks) - 1) + [latent_size]
+    basis_size = int(sum(pcs_per_mask))
 
     if getattr(args, "tilt_series", False):
         raise ValueError("PPCA pipeline mode does not support --tilt-series yet")
 
-    # Multi-mask support: build masks array and PC assignment
+    # Multi-mask support: components are grouped by mask, complement first, so that the
+    # pipeline can drop the leading zdim_for_rest complement components after embedding.
     ppca_pc_mask_assignment = None
     if len(focus_masks) > 1:
-        pcs_per_mask_str = getattr(args, "ppca_pcs_per_mask", None)
-        if pcs_per_mask_str is not None:
-            pcs_per_mask = [int(x) for x in pcs_per_mask_str.split(",")]
-            if len(pcs_per_mask) != len(focus_masks):
-                raise ValueError(
-                    f"--ppca-pcs-per-mask has {len(pcs_per_mask)} entries but there are {len(focus_masks)} masks"
-                )
-            if sum(pcs_per_mask) != basis_size:
-                raise ValueError(f"--ppca-pcs-per-mask sums to {sum(pcs_per_mask)} but --ppca-zdim is {basis_size}")
-            assignment = []
-            for mask_idx, n_pcs in enumerate(pcs_per_mask):
-                assignment.extend([mask_idx] * n_pcs)
-            ppca_pc_mask_assignment = np.array(assignment, dtype=np.int32)
-        # else: EM() will default to even split
+        ppca_pc_mask_assignment = np.repeat(np.arange(len(focus_masks)), pcs_per_mask).astype(np.int32)
+        logger.info("PPCA multi-mask fit: components per mask (complement first) = %s", pcs_per_mask)
 
     logger.warning("PPCA pipeline mode currently uses the provisional hybrid-shell prior. This should be tightened up.")
 
@@ -1241,6 +1299,7 @@ def _run_ppca_refinement(
     U_full = _as_pipeline_basis_dtype(U_full)
     u_rescaled = U_full
 
+    mean_knocked_out = False
     use_em_contrasts = (
         bool(getattr(args, "ppca_embed_use_em_contrasts", False))
         and contrast_mode == "marginalize"
@@ -1261,23 +1320,35 @@ def _run_ppca_refinement(
             latent_precision_noreg,
             contrasts,
             contrasts_noreg,
-        ) = _build_ppca_embedding_outputs(expected_zs, second_moment_zs, S_ppca, posterior_info["mean_c"], basis_size)
+        ) = _build_ppca_embedding_outputs(
+            expected_zs, second_moment_zs, S_ppca, posterior_info["mean_c"], basis_size, latent_size
+        )
         embedding_source = "em_posteriors"
     else:
         # Default: re-profile contrasts via the embedding grid search.
         # This is the same path the covariance pipeline uses, guaranteeing
         # ``latent_coords`` is in the covariance-PCA "true alpha" convention.
+        if getattr(options, "contrast", "none") == "contrast_qr":
+            if vol_batch_size is None:
+                vol_batch_size = utils.get_vol_batch_size(dataset.grid_size, gpu_memory)
+            U_full, S_ppca = _knock_out_mean_from_ppca_basis(
+                U_full, S_ppca, means, focus_masks, pcs_per_mask, dataset.volume_shape, args, vol_batch_size
+            )
+            U_full = _as_pipeline_basis_dtype(U_full)
+            u_rescaled = U_full
+            mean_knocked_out = True
         u = {"rescaled": U_full, "real": None}
 
         # ── Optional: truncate trailing PCs at embed time (off by default) ──
         s_for_embed = np.asarray(S_ppca, dtype=np.float32).copy()
         eff_zdim = int(getattr(args, "ppca_effective_zdim", 0))
-        if eff_zdim > 0 and eff_zdim < basis_size:
-            s_for_embed[eff_zdim:] = 1e-12
+        if eff_zdim > 0 and eff_zdim < latent_size:
+            # Complement-mask components come first; truncate within the focus block only.
+            s_for_embed[basis_size - latent_size + eff_zdim :] = 1e-12
             logger.info(
                 "PPCA: --ppca-effective-zdim=%d; floored trailing %d eigenvalues for embedding",
                 eff_zdim,
-                basis_size - eff_zdim,
+                latent_size - eff_zdim,
             )
 
         s = {"rescaled": s_for_embed, "real": None}
@@ -1293,7 +1364,7 @@ def _run_ppca_refinement(
             u,
             s,
             dataset,
-            np.asarray(focus_masks[-1], dtype=np.float32),
+            np.asarray(solvent_mask if len(focus_masks) > 1 else focus_masks[-1], dtype=np.float32),
             options,
             gpu_memory,
             focus_masks,
@@ -1325,6 +1396,9 @@ def _run_ppca_refinement(
         "iteration_data": iteration_data,
         "prior_info": prior_info,
         "basis_size": basis_size,
+        "latent_size": latent_size,
+        "pcs_per_mask": pcs_per_mask,
+        "mean_knocked_out": mean_knocked_out,
         "contrast_mode": contrast_mode,
         "prior_mode": "hybrid_shell",
         "downsample": {
@@ -1812,6 +1886,9 @@ def standard_recovar_pipeline(args):
         n_pcs_to_keep = np.max(np.append(options.zs_dim_to_test, 50))
 
         if getattr(args, "use_ppca", False):
+            zdim_for_rest = _resolve_ppca_pcs_per_mask(
+                args, num_foc_masks, int(np.max(options.zs_dim_to_test)), zdim_for_rest
+            )[0]
             ppca_result = _run_ppca_refinement(
                 ds,
                 means,
@@ -1824,6 +1901,7 @@ def standard_recovar_pipeline(args):
                 focus_masks,
                 zdim_for_rest,
                 solvent_mask=volume_mask,
+                vol_batch_size=plan.volume_batch_size,
             )
             u = {"rescaled": ppca_result["u_rescaled"], "real": None}
             s = {"rescaled": ppca_result["s_rescaled"], "real": None}
@@ -1840,6 +1918,9 @@ def standard_recovar_pipeline(args):
             est_contrasts_noreg = ppca_result["contrasts_noreg"]
             ppca_info = {
                 "basis_size": int(ppca_result["basis_size"]),
+                "latent_size": int(ppca_result["latent_size"]),
+                "pcs_per_mask": [int(x) for x in ppca_result["pcs_per_mask"]],
+                "mean_knocked_out": bool(ppca_result["mean_knocked_out"]),
                 "contrast_mode": ppca_result["contrast_mode"],
                 "prior_mode": ppca_result["prior_mode"],
                 "downsample": ppca_result["downsample"],
