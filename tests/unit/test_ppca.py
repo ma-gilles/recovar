@@ -427,6 +427,93 @@ def test_E_M_step_batch_half_contrast_rhs_uses_basis_adjoint(monkeypatch, gpu_de
     assert calls == [("linear_interp", True, True)]
 
 
+@pytest.mark.parametrize("assignment", [None, np.array([0, 0, 1, 1, 1])])
+def test_posteriors_rotate_into_the_orthonormalised_basis(assignment):
+    """``W z`` must equal ``U diag(sqrt(s)) z'`` for the posteriors the EM returns."""
+    from recovar.core import fourier_transform_utils as ftu
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(7)
+    volume_shape = (6, 6, 6)
+    q = 5
+    W_real = rng.standard_normal((q, *volume_shape)).astype(np.float32)
+    W_half = np.asarray(ftu.get_dft3_real(jnp.asarray(W_real))).reshape(q, -1).T
+    if assignment is None:
+        U_real, eigenvalues, Vt = ppca_impl._orthonormalize_W_to_basis(W_half, volume_shape)
+    else:
+        U_real, eigenvalues, Vt = ppca_impl._orthonormalize_W_to_basis_multimask(W_half, volume_shape, assignment)
+        assert np.all(Vt[:2, 2:] == 0) and np.all(Vt[2:, :2] == 0)
+
+    z = rng.standard_normal((4, q)).astype(np.float32)
+    second = np.einsum("ni,nj->nij", z, z) + np.eye(q, dtype=np.float32)[None]
+    z_rot, second_rot = ppca_impl._rotate_posteriors_to_basis(z, second, Vt)
+
+    scaled_basis = U_real.reshape(q, -1).T * np.sqrt(eigenvalues)[None, :]
+    loadings = W_real.reshape(q, -1).T
+    np.testing.assert_allclose(scaled_basis @ z_rot.T, loadings @ z.T, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(
+        np.einsum("va,nab,wb->nvw", scaled_basis[:20], second_rot, scaled_basis[:20]),
+        np.einsum("va,nab,wb->nvw", loadings[:20], second, loadings[:20]),
+        rtol=1e-3,
+        atol=1e-3,
+    )
+
+
+def test_E_M_step_batch_half_returns_latent_second_moment_under_contrast(monkeypatch):
+    """With a contrast model the returned second moment is E[z z^T | y], not E[c^2 z z^T | y]."""
+    from recovar.ppca import contrast_posterior
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(56)
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=3, basis_size=2)
+    n, q = 3, 2
+    latent = jnp.asarray(np.tile(2.0 * np.eye(q, dtype=np.float32), (n, 1, 1)))
+    weighted = jnp.asarray(np.tile(5.0 * np.eye(q, dtype=np.float32), (n, 1, 1)))
+
+    def fake_solve(**_kwargs):
+        zeros = jnp.zeros((n, q), dtype=jnp.float32)
+        return contrast_posterior.LatentPosteriorResult(
+            mean_z=zeros,
+            cov_z=latent,
+            second_moment_z=latent,
+            mean_c=jnp.ones(n),
+            second_moment_c=jnp.ones(n),
+            mean_cz=zeros,
+            mean_c2z=zeros,
+            second_moment_czz=weighted,
+            contrast_nodes=jnp.ones(1),
+            contrast_weights_posterior=jnp.ones((n, 1)),
+            best_contrast=jnp.ones(n),
+            profile_scores=None,
+            marginal_ll=jnp.zeros(n),
+        )
+
+    monkeypatch.setattr(contrast_posterior, "solve_latent_posterior", fake_solve)
+    tri_sz = ppca_impl._tri_size(q)
+    out = ppca_impl.E_M_step_batch_half(
+        d["images_half"],
+        jnp.zeros((d["half_volume_size"], tri_sz), dtype=np.float32),
+        jnp.zeros((d["half_volume_size"], q), dtype=np.complex64),
+        d["mean_full"],
+        d["W_half"],
+        d["CTF_params"],
+        d["rotation_matrices"],
+        d["translations"],
+        d["image_shape"],
+        d["volume_shape"],
+        d["grid_size"],
+        d["voxel_size"],
+        d["noise_variance_half"],
+        d["ctf_evaluator"],
+        compute_ll=True,
+        compute_stats=False,
+        contrast_mode="marginalize",
+        contrast_grid=jnp.ones(1),
+        contrast_weights=jnp.ones(1),
+    )
+    np.testing.assert_array_equal(np.asarray(out[3]), np.asarray(latent))
+
+
 def test_E_M_step_batch_half_no_stats():
     """Verify compute_stats=False skips LHS/RHS accumulation."""
     from recovar.ppca.ppca import E_M_step_batch_half, _tri_size
@@ -542,8 +629,15 @@ def test_em_return_posterior_info_exposes_mean_c(monkeypatch):
     assert U.shape == (8, 2)
     assert S.shape == (2,)
     assert W.shape == (8, 2)
-    np.testing.assert_allclose(expected_zs, np.array([[1.0, 2.0]], dtype=np.float32))
-    np.testing.assert_allclose(second_moment_zs, np.array([np.eye(2, dtype=np.float32) * 3.0]))
+    # The posteriors come back in the coordinates of the returned basis: W z = U diag(sqrt(S)) z'.
+    scaled_basis = np.asarray(U) * np.sqrt(np.asarray(S))[None, :]
+    W_out = np.asarray(W)
+    np.testing.assert_allclose(scaled_basis @ expected_zs[0], W_out @ np.array([1.0, 2.0]), atol=1e-5)
+    np.testing.assert_allclose(
+        scaled_basis @ second_moment_zs[0] @ np.conj(scaled_basis).T,
+        W_out @ (3.0 * np.eye(2)) @ np.conj(W_out).T,
+        atol=1e-4,
+    )
     assert iteration_data[0]["Iteration"] == 0
     np.testing.assert_allclose(posterior_info["mean_c"], np.array([1.3], dtype=np.float32))
 

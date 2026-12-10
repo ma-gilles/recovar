@@ -280,6 +280,7 @@ def E_M_step_batch_half(
             contrast_variance=contrast_variance,
         )
         expected_zs = result.mean_z
+        second_moment_zs = result.second_moment_z
         mean_cz = result.mean_cz
         mean_c2z = result.mean_c2z
         second_moment_czz = result.second_moment_czz
@@ -356,7 +357,7 @@ def E_M_step_batch_half(
         lhs_summed,
         rhs_summed,
         expected_zs,
-        second_moment_czz,
+        second_moment_zs,
         ll_sum,
         ll_per_image,
         mean_c,
@@ -914,6 +915,18 @@ def batch_unvec(x):
     return x.reshape(-1, n, n).swapaxes(-1, -2)
 
 
+def _rotate_posteriors_to_basis(expected_zs, second_moment_zs, Vt):
+    """Express latent posteriors of ``W`` in the coordinates of its orthonormalised basis.
+
+    ``W = U diag(sqrt(s)) Vt``, so ``W z = U diag(sqrt(s)) (Vt z)``: the coordinates that go with the
+    returned ``(U, s)`` are ``Vt z``, with second moment ``Vt E[z z^T] Vt^T``.
+    """
+    Vt = np.asarray(Vt, dtype=np.float64)
+    mean = np.asarray(expected_zs).real @ Vt.T
+    second = np.einsum("ab,nbc,dc->nad", Vt, np.asarray(second_moment_zs).real, Vt)
+    return mean.astype(np.float32), second.astype(np.float32)
+
+
 def _orthonormalize_W_to_basis(W_half, volume_shape):
     """Orthonormalise a half-Fourier loading matrix in real space.
 
@@ -946,6 +959,9 @@ def _orthonormalize_W_to_basis_multimask(W_half, volume_shape, pc_mask_assignmen
 
     This preserves mask localization that the projected CG M-step enforces.
     PCs assigned to different masks are never mixed by the SVD.
+
+    Returns ``(U_real, s, Vt)`` like :func:`_orthonormalize_W_to_basis`; ``Vt`` is block diagonal
+    over the mask groups, so ``W = U diag(sqrt(s)) Vt`` column group by column group.
     """
     vs = volume_shape
     half_vs = ftu.volume_shape_to_half_volume_shape(vs)
@@ -959,13 +975,15 @@ def _orthonormalize_W_to_basis_multimask(W_half, volume_shape, pc_mask_assignmen
 
     U_out = np.zeros_like(W_real)
     s_out = np.zeros(q, dtype=np.float32)
+    Vt_out = np.zeros((q, q), dtype=np.float32)
 
     for mask_idx in range(int(assignment.max()) + 1):
         cols = np.where(assignment == mask_idx)[0]
         if len(cols) == 0:
             continue
         W_block = W_real[:, cols]
-        U_block, S_block, _Vt = np.linalg.svd(W_block, full_matrices=False)
+        U_block, S_block, Vt_block = np.linalg.svd(W_block, full_matrices=False)
+        Vt_out[np.ix_(cols, cols)] = Vt_block
         s_block = (S_block**2 * vol_size).astype(np.float32)
         U_block = U_block / np.sqrt(vol_size)
         # Place back into the original column order
@@ -974,7 +992,7 @@ def _orthonormalize_W_to_basis_multimask(W_half, volume_shape, pc_mask_assignmen
             s_out[c] = s_block[i]
 
     U_real = U_out.T.reshape(q, *vs).astype(np.float32)
-    return U_real, s_out, None
+    return U_real, s_out, Vt_out
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -1227,7 +1245,9 @@ def EM(
         U: Principal components (SVD of W in half-Fourier).
         S: Singular values squared.
         W: Final loading matrix in half-Fourier.
-        expected_zs, second_moment_zs: Final posterior moments.
+        expected_zs, second_moment_zs: Posterior moments ``E[z | y]`` and ``E[z z^T | y]`` from the last
+            E-step, in the coordinates of the returned basis (``W z = U diag(sqrt(S)) z'``),
+            ordered half-set after half-set.
         iteration_data (optional), posterior_info (optional).
     """
     # Initialize
@@ -1573,13 +1593,14 @@ def EM(
     # When multi-mask is active, use per-mask-block SVD to preserve
     # localization: PCs assigned to different masks are never mixed.
     if pc_mask_assignment is not None:
-        U_real, S_squared, _Vt = _orthonormalize_W_to_basis_multimask(
+        U_real, S_squared, Vt = _orthonormalize_W_to_basis_multimask(
             W,
             volume_shape,
             pc_mask_assignment,
         )
     else:
-        U_real, S_squared, _Vt = _orthonormalize_W_to_basis(W, volume_shape)
+        U_real, S_squared, Vt = _orthonormalize_W_to_basis(W, volume_shape)
+    expected_zs, second_moment_zs = _rotate_posteriors_to_basis(expected_zs, second_moment_zs, Vt)
     q_out = U_real.shape[0]
     U_half_F = ftu.get_dft3_real(jnp.array(U_real))  # (q, *half_vs)
     U = U_half_F.reshape(q_out, -1).T  # (half_vol, q)
