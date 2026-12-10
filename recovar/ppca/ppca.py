@@ -915,6 +915,20 @@ def batch_unvec(x):
     return x.reshape(-1, n, n).swapaxes(-1, -2)
 
 
+def _em_batch_size(volume_shape, requested=200):
+    """Images per EM batch: ``requested``, lowered where the per-image backprojection would overflow.
+
+    The LHS accumulation backprojects every image of a batch into its own half-volume column
+    (:func:`recovar.cuda_backproject.per_image_backproject`), whose kernel index is 32-bit. With 200
+    images that overflows from a fitting box of about 278 upwards (seen as CUDA_ERROR_ILLEGAL_ADDRESS
+    at box 318).
+    """
+    from recovar.cuda_backproject import max_images_per_image_backproject
+
+    half_volume_size = int(np.prod(ftu.volume_shape_to_half_volume_shape(tuple(volume_shape))))
+    return int(min(requested, max_images_per_image_backproject(half_volume_size)))
+
+
 def _rotate_posteriors_to_basis(expected_zs, second_moment_zs, Vt):
     """Express latent posteriors of ``W`` in the coordinates of its orthonormalised basis.
 
@@ -1277,7 +1291,7 @@ def EM(
     # Larger batches amortize per-batch overhead (kernel launches, backprojection).
     # 200 is optimal for 256³/20 PCs on 80 GB GPU (~37 GB peak, 4.6 ms/img).
     # Smaller grids use less memory so the same batch size is safe.
-    batch_size = 200
+    batch_size = _em_batch_size(volume_shape)
     W = W_initial
 
     # Keep the raw Fourier mean here. EM_step/EM_step_half precompute cubic

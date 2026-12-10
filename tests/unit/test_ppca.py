@@ -661,3 +661,19 @@ def test_batch_vec_unvec_roundtrip_gpu(gpu_device):
 
     np.testing.assert_allclose(cpu_v, gpu_v, atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(cpu_rt, gpu_rt, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("box, expected", [(128, 200), (256, 200), (318, 132), (512, 31)])
+def test_em_batch_size_keeps_the_per_image_backprojection_index_in_32_bits(box, expected):
+    """half-volume voxels x images per batch must stay below 2**31 (crash at fitting box 318 with 200)."""
+    from recovar.cuda_backproject import max_images_per_image_backproject
+    from recovar.ppca import ppca as ppca_impl
+
+    batch = ppca_impl._em_batch_size((box, box, box))
+    half_volume_size = box * box * (box // 2 + 1)
+    assert batch == expected
+    assert half_volume_size * batch < 2**31
+    assert batch == min(200, max_images_per_image_backproject(half_volume_size))
+    # One more image than the limit would overflow.
+    assert half_volume_size * (max_images_per_image_backproject(half_volume_size) + 1) >= 2**31
+
