@@ -126,6 +126,25 @@ orthogonalized against the mean inside that mask and re-orthonormalized. Two con
 - the step is skipped with `--ppca-embed-use-em-contrasts`, which keeps the EM's own
   contrast and latent posteriors.
 
+## Tilt series
+
+For cryo-ET the EM treats every tilt image as an independent sample with its own latent and
+contrast, exactly as for single-particle images; only the batching differs (whole particles
+are packed into each batch). The fitted loadings estimate the same covariance, and the
+pipeline's embedding then solves one latent per particle in that basis, with one contrast per
+tilt or per particle (`--shared_contrast_across_tilts`).
+
+Tying the tilts of a particle to one latent inside the E-step (summing $H$, $g$, $h$ over
+the particle) was implemented and compared on six synthetic tilt-series datasets (21 tilts,
+3000 particles). It gave eigenvalues 5 to 10 times too small and worse embeddings in every
+case, so it is not used. The reason is not established; rescaling the loadings so that the
+average $E[zz^T]$ is the identity restored the eigenvalue scale on a small test but not the
+embedding.
+
+Not supported for tilt series: a reduced fitting box (`--ppca-downsample-resolution` other
+than `auto`, which keeps the pipeline box), `--ppca-embed-use-em-contrasts`, and the
+projected-covariance and RefitB refinements.
+
 ## Code references
 
 | What | Where |
@@ -137,4 +156,6 @@ orthogonalized against the mean inside that mask and re-orthonormalized. Two con
 | Eigenvalue / warmup | `recovar/ppca/ppca.py:EM` (loop body) |
 | Mean removal before the contrast embedding | `recovar/commands/pipeline.py:_knock_out_mean_from_ppca_basis`, `recovar/heterogeneity/principal_components.py:knock_out_mean_component_2` |
 | EM threading | `recovar/ppca/ppca.py:EM_step_half` |
+| Tilt-series batching | `recovar/ppca/ppca.py:_iter_processed_batches_half` |
+| Tilt-series option checks | `recovar/commands/pipeline.py:_run_ppca_refinement` |
 | Spectral eigendecomp | `recovar/ppca/contrast_posterior.py:_spectral_decomposition` |

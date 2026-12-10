@@ -89,19 +89,12 @@ def _e_step_half_inner(
     disc_type_mean,
     disc_type,
     z_prior_precision_diag,  # (q,) array of 1/var per dim. Use jnp.ones(q) for identity prior.
-    group_ids=None,
 ):
     """JIT'd E-step core: computes sufficient stats and c=1 posterior.
 
     Returns sufficient statistics (H, g, h, t, nu, y_norm_sq) plus
     noise-whitened images/mean/CTF for backprojection, and the standard
     (c=1) posterior moments.
-
-    ``group_ids`` (one integer in ``[0, batch)`` per image) marks images that share one latent
-    variable: the tilts of a cryo-ET particle. The sufficient statistics are then summed over
-    each group, so the returned statistics have one row per group slot (``batch`` slots, the
-    unused ones all zero), while the posterior moments are returned per image, each image
-    carrying its group's posterior. With ``group_ids=None`` every image is its own group.
 
     Contrast dispatch happens OUTSIDE JIT in E_M_step_batch_half.
     """
@@ -137,12 +130,6 @@ def _e_step_half_inner(
     nu = jnp.sum(rfft_w * jnp.real(jnp.conj(projected_mean_half) * projected_mean_half), axis=-1)
     y_norm_sq = jnp.sum(rfft_w * jnp.real(jnp.conj(images_half) * images_half), axis=-1)
 
-    n_batch = images_half.shape[0]
-    if group_ids is not None:
-        H, g, h, t, nu, y_norm_sq = (
-            jax.ops.segment_sum(stat, group_ids, num_segments=n_batch) for stat in (H, g, h, t, nu, y_norm_sq)
-        )
-
     # Standard c=1 posterior (always computed — used for LL and as fallback).
     # Caller always supplies z_prior_precision_diag (a (q,) array). For the
     # default identity prior z ~ N(0, I), pass jnp.ones(q). For a calibrated
@@ -157,24 +144,14 @@ def _e_step_half_inner(
     if compute_ll:
         u = b_n.squeeze(-1)
         quad = jnp.real(jnp.sum(jnp.conj(u) * (M_n_inv @ u[..., None]).squeeze(-1), axis=-1))
+        r2 = jnp.sum(rfft_w * jnp.real(jnp.conj(images_half) * images_half), axis=-1)
         centered_half = images_half - projected_mean_half
         r2 = jnp.sum(rfft_w * jnp.real(jnp.conj(centered_half) * centered_half), axis=-1)
         L = jnp.linalg.cholesky(M_n)
         logdetM = 2.0 * jnp.sum(jnp.log(jnp.real(jnp.diagonal(L, axis1=1, axis2=2))), axis=-1)
         d_n = np.prod(image_shape)
-        if group_ids is None:
-            ll_per_image = -0.5 * (d_n * jnp.log(2.0 * jnp.pi) + r2 - quad + logdetM)
-            ll_sum = jnp.sum(ll_per_image)
-        else:
-            # r2 is per image; quad and logdetM are per latent, i.e. per used group slot.
-            used = jax.ops.segment_sum(jnp.ones(n_batch), group_ids, num_segments=n_batch) > 0
-            ll_sum = -0.5 * (
-                jnp.sum(d_n * jnp.log(2.0 * jnp.pi) + r2) + jnp.sum(jnp.where(used, logdetM - quad, 0.0))
-            )
-
-    if group_ids is not None:
-        expected_zs = expected_zs[group_ids]
-        second_moment_zs = second_moment_zs[group_ids]
+        ll_per_image = -0.5 * (d_n * jnp.log(2.0 * jnp.pi) + r2 - quad + logdetM)
+        ll_sum = jnp.sum(ll_per_image)
 
     # Whitened residual power per half-pixel, summed over batch (c=1 approximation).
     # Used by the noise update: new_σ²(k) ≈ σ²_old(k) * <|r_w|²>_shell.
@@ -198,27 +175,6 @@ def _e_step_half_inner(
         y_norm_sq,
         residual_power_half,
     )
-
-
-@jax.jit
-def _grouped_posterior_given_contrast(H, g, h, contrast, lambdas, group_ids):
-    """Latent posterior shared by the images of a group, given one contrast per image.
-
-    With the contrasts ``c_i`` fixed, the images of a group give
-    ``z ~ N(A^{-1} q, A^{-1})`` with ``A = Lambda^{-1} + sum_i c_i^2 H_i`` and
-    ``q = sum_i (c_i g_i - c_i^2 h_i)``. Returns per-image ``E[z]``, ``E[c z]``, ``E[c^2 z]``
-    and ``E[c^2 z z^T]``, each image carrying its group's posterior and its own contrast.
-    """
-    n_slots = H.shape[0]
-    c = contrast
-    c2 = c**2
-    precision = jax.ops.segment_sum(c2[:, None, None] * H, group_ids, num_segments=n_slots) + jnp.diag(1.0 / lambdas)
-    rhs = jax.ops.segment_sum(c[:, None] * g - c2[:, None] * h, group_ids, num_segments=n_slots)
-    covariance = jnp.linalg.inv(precision)
-    mean = jnp.einsum("bij,bj->bi", covariance, rhs)
-    second_moment = covariance + mean[:, :, None] * mean[:, None, :]
-    mean_i = mean[group_ids]
-    return mean_i, c[:, None] * mean_i, c2[:, None] * mean_i, c2[:, None, None] * second_moment[group_ids]
 
 
 def E_M_step_batch_half(
@@ -246,27 +202,12 @@ def E_M_step_batch_half(
     eigenvalues=None,
     contrast_mean=1.0,
     contrast_variance=np.inf,
-    group_ids=None,
-    group_contrast_shared=False,
 ):
     """Half-spectrum, upper-triangular-LHS variant of :func:`E_M_step_batch`.
 
     E-step is JIT'd. LHS backprojection uses the fused CUDA kernel.
     When contrast_mode != "none", uses contrast-weighted moments:
       LHS += CTF² ⊗ E[c²zz^T],  RHS += CTF·y·E[cz]^T - CTF·Aμ·E[c²z]^T
-
-    ``group_ids`` (see :func:`_e_step_half_inner`) ties the images of one cryo-ET particle to a
-    single latent. The M-step sums are unchanged: each image contributes with its particle's
-    posterior moments. With a contrast model there are two cases:
-
-    * ``group_contrast_shared=True``: the particle has one contrast, marginalized jointly with
-      the latent from the statistics summed over its tilts.
-    * ``group_contrast_shared=False`` (the pipeline default for tilt series): every tilt has its
-      own contrast. A shared latent with several contrasts has no one-dimensional quadrature, so
-      each tilt's contrast is first estimated from that tilt alone (its marginal posterior mean)
-      and the particle's latent posterior is then computed given those contrasts
-      (:func:`_grouped_posterior_given_contrast`). The uncertainty of the contrasts is not
-      propagated, and the reported marginal likelihood is the per-tilt one.
     """
     basis_size = W_half.shape[1]
     tri_i, tri_j = np.triu_indices(basis_size)
@@ -281,8 +222,6 @@ def E_M_step_batch_half(
         z_prior_precision_diag = 1.0 / jnp.maximum(jnp.asarray(eigenvalues, dtype=W_half.real.dtype), 1e-12)
     else:
         z_prior_precision_diag = jnp.ones(basis_size, dtype=W_half.real.dtype)
-    ids = None if group_ids is None else jnp.asarray(group_ids, dtype=jnp.int32)
-    per_image_contrast = ids is not None and contrast_mode != "none" and not group_contrast_shared
     (
         expected_zs,
         second_moment_zs,
@@ -314,8 +253,6 @@ def E_M_step_batch_half(
         disc_type_mean,
         disc_type,
         z_prior_precision_diag,
-        # With per-image contrasts the statistics stay per image; they are grouped below.
-        group_ids=None if per_image_contrast else ids,
     )
     ## TODO: WHY IS THIS OUTSIDE OF JIT?
     # --- Contrast dispatch (outside JIT) ---
@@ -348,18 +285,6 @@ def E_M_step_batch_half(
         second_moment_czz = result.second_moment_czz
         mean_c = result.mean_c
         marginal_ll_batch = result.marginal_ll
-        if per_image_contrast:
-            expected_zs, mean_cz, mean_c2z, second_moment_czz = _grouped_posterior_given_contrast(
-                H, g, h, mean_c, jnp.asarray(eigenvalues, dtype=H.dtype), ids
-            )
-        elif ids is not None:
-            # The statistics were one row per group slot: give each image its group's posterior,
-            # and count each group's marginal likelihood once.
-            expected_zs, mean_cz, mean_c2z, second_moment_czz, mean_c = (
-                moment[ids] for moment in (expected_zs, mean_cz, mean_c2z, second_moment_czz, mean_c)
-            )
-            if marginal_ll_batch is not None:
-                marginal_ll_batch = marginal_ll_batch[np.unique(np.asarray(group_ids))]
 
     # --- backprojection ---
     if compute_stats:
@@ -703,11 +628,15 @@ def _pcg_hard_mstep(
 
 
 def _iter_processed_batches_half(experiment_dataset, batch_size):
-    """Yield processed half-spectrum images, CTF parameters, poses, image indices and group ids.
+    """Yield processed half-spectrum images, CTF parameters, poses and image indices.
 
-    For tilt series each batch packs whole particles up to ``batch_size`` images, and the group
-    ids (``0..n_particles-1`` within the batch, one per image) say which images belong to the
-    same particle. For single-particle data the group ids are ``None``.
+    Tilt series are read in batches that pack whole particles up to ``batch_size`` images (the
+    default tilt-series iteration yields one particle per batch, which is many small GPU calls).
+    The EM itself treats every tilt image as an independent sample with its own latent and
+    contrast: it estimates the loadings, and the pipeline's embedding then solves one latent
+    per particle in that basis. Tying the tilts of a particle to one latent inside the EM was
+    tried and gave worse eigenvalue scale and embeddings on synthetic tilt series
+    (docs/math/contrast_in_ppca_em.md, "Tilt series").
     """
     tilt_series = bool(getattr(experiment_dataset, "tilt_series_flag", False))
     for (
@@ -716,24 +645,15 @@ def _iter_processed_batches_half(experiment_dataset, batch_size):
         translations,
         ctf_params,
         _noise_variance,
-        particle_indices,
+        _particle_indices,
         image_indices,
     ) in experiment_dataset.iter_batches(batch_size, by_image=not tilt_series, pack_groups=tilt_series):
-        group_ids = None
-        if tilt_series:
-            particle_ids = np.asarray(particle_indices).reshape(-1)
-            if particle_ids.size != np.asarray(image_indices).size:
-                raise ValueError(
-                    f"tilt-series batch has {particle_ids.size} particle ids for {np.asarray(image_indices).size} images"
-                )
-            group_ids = np.unique(particle_ids, return_inverse=True)[1].astype(np.int32)
         yield (
             experiment_dataset.process_images_half(batch, apply_image_mask=False),
             ctf_params,
             rotation_matrices,
             translations,
             image_indices,
-            group_ids,
         )
 
 
@@ -757,7 +677,6 @@ def EM_step_half(
     contrast_mean=1.0,
     contrast_variance=np.inf,
     return_mean_c=False,
-    group_contrast_shared=False,
     masks=None,
     pc_mask_assignment=None,
 ):
@@ -816,14 +735,9 @@ def EM_step_half(
     n_images_total = 0
 
     for ds in halfset_datasets:
-        for (
-            batch_half,
-            ctf_params,
-            rotation_matrices,
-            translations,
-            batch_image_ind,
-            group_ids,
-        ) in _iter_processed_batches_half(ds, batch_size):
+        for batch_half, ctf_params, rotation_matrices, translations, batch_image_ind in _iter_processed_batches_half(
+            ds, batch_size
+        ):
             noise_variance_half = ds.noise.get_half(batch_image_ind)
             (
                 lhs_summed,
@@ -861,8 +775,6 @@ def EM_step_half(
                 eigenvalues=eigenvalues,
                 contrast_mean=contrast_mean,
                 contrast_variance=contrast_variance,
-                group_ids=group_ids,
-                group_contrast_shared=group_contrast_shared,
             )
             expected_zs.append(np.array(ez_batch))
             second_moment_zs.append(np.array(smz_batch))
@@ -1274,7 +1186,6 @@ def EM(
     contrast_weights=None,
     contrast_mean=1.0,
     contrast_variance=np.inf,
-    group_contrast_shared=False,
     projcov_every=0,
     projcov_start=0,
     refitb_every=0,
@@ -1412,7 +1323,6 @@ def EM(
             contrast_mean=contrast_mean,
             contrast_variance=contrast_variance,
             return_mean_c=True,
-            group_contrast_shared=group_contrast_shared,
             masks=masks,
             pc_mask_assignment=pc_mask_assignment,
         )
@@ -1582,7 +1492,7 @@ def EM(
                 disc_type_mean,
             )
             for _ds in halfset_datasets:
-                for _bh, _cp, _rm, _tr, _bi, _gi in _iter_processed_batches_half(_ds, batch_size):
+                for _bh, _cp, _rm, _tr, _bi in _iter_processed_batches_half(_ds, batch_size):
                     _nvh = _ds.noise.get_half(_bi)
                     _, _, _, _, _llb, _, _, _, _, _ = E_M_step_batch_half(
                         _bh,
@@ -1603,7 +1513,6 @@ def EM(
                         disc_type_mean=disc_type_mean,
                         disc_type=disc_type,
                         compute_stats=False,
-                        group_ids=_gi,
                     )
                     ll_sum_r += _llb
             _Wph = ftu.full_volume_to_half_volume(W_prior.T, vs).T if W_prior.shape[0] != W.shape[0] else W_prior
