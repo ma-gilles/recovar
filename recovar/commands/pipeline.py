@@ -1115,7 +1115,8 @@ def _knock_out_mean_from_ppca_basis(u_full, eigenvalues, means, masks, pcs_per_m
     cannot separate them (paper S3.2). The covariance path removes the mean direction in
     ``principal_components.estimate_principal_components`` (``contrast_qr``); PPCA must do the
     same. Each mask's block of components is treated separately so that blocks stay confined
-    to their own mask.
+    to their own mask. See docs/math/contrast_in_ppca_em.md, "Mean direction and the contrast
+    embedding".
     """
     mean_used = (
         (means.corrected0reg + means.corrected1reg) / 2 if args.use_reg_mean_in_contrast else means.combined
