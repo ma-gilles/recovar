@@ -500,12 +500,13 @@ def _mstep_apply_fourier_op(V_real, lhs_tri, reg_diag, q, vs, unpack_fn, G):
     return G[None] * result
 
 
-def _mstep_cg_projected(matvec, b, x0, maxiter, tol, precond, project):
+def _mstep_cg_projected(matvec, b, x0, maxiter, tol, precond, project, trace=None):
     """Projected preconditioned CG for multi-mask M-step.
 
     Applies ``project`` after each update to enforce
     per-PC support constraints. When ``project`` is identity this reduces to
-    standard PCG.
+    standard PCG. ``trace``, if a list, receives ``(iteration, pAp, rz, rr)`` per iteration
+    (diagnostics for a non-finite solve).
     """
     x = project(x0)
     r = project(b - matvec(x))
@@ -513,7 +514,9 @@ def _mstep_cg_projected(matvec, b, x0, maxiter, tol, precond, project):
     p = z
     rz = float(jnp.sum(r * z))
     b2 = max(float(jnp.sum(b * b)), 1e-30)
-    for _ in range(maxiter):
+    if trace is not None:
+        trace.append((-1, float("nan"), rz, b2))
+    for iteration in range(maxiter):
         Ap = project(matvec(p))
         pAp = float(jnp.sum(p * Ap))
         if pAp < 1e-30:
@@ -522,6 +525,8 @@ def _mstep_cg_projected(matvec, b, x0, maxiter, tol, precond, project):
         x = x + alpha * p
         r = r - alpha * Ap
         rr = float(jnp.sum(r * r))
+        if trace is not None:
+            trace.append((iteration, pAp, rz, rr))
         if jnp.sqrt(rr / b2) < tol:
             break
         z = project(precond(r)) if precond is not None else r
@@ -566,6 +571,7 @@ def _pcg_hard_mstep(
     tol=1e-4,
     masks=None,
     pc_mask_assignment=None,
+    trace=None,
 ):
     """Masked, K-internalised PCG hard M-step.
 
@@ -655,7 +661,7 @@ def _pcg_hard_mstep(
         x0 = gather(W0_r).astype(jnp.float32)
     x0 = project_pc(x0)
 
-    Z_flat = _mstep_cg_projected(matvec, rhs_flat, x0, maxiter, tol, precond, project_pc)
+    Z_flat = _mstep_cg_projected(matvec, rhs_flat, x0, maxiter, tol, precond, project_pc, trace=trace)
     return scatter(Z_flat).astype(jnp.float32)
 
 
@@ -857,6 +863,7 @@ def EM_step_half(
     # Ensure lhs is on GPU for the M-step solve (no-op if already there).
     if not isinstance(lhs_summed, jnp.ndarray):
         lhs_summed = jnp.asarray(lhs_summed)
+    cg_trace = []
     W_real = _pcg_hard_mstep(
         lhs_summed,
         rhs_summed,
@@ -870,13 +877,32 @@ def EM_step_half(
         tol=1e-4,
         masks=masks,
         pc_mask_assignment=pc_mask_assignment,
+        trace=cg_trace,
     )
     # (q, D, D, D) real → (half_vol, q) half-Fourier
     W = ftu.get_dft3_real(W_real).reshape(basis_size, -1).T
 
     if jnp.any(jnp.isnan(W)):
-        logger.error("EM_step_half: NaN in W after M-step")
-        raise ValueError("NaN in W after M-step")
+        # Say where the non-finite values first appear: the accumulated statistics, the
+        # regulariser, the warm start, or the conjugate-gradient iterations themselves.
+        def _describe(name, array):
+            array = np.asarray(array)
+            finite = np.isfinite(array)
+            largest = float(np.max(np.abs(array[finite]))) if finite.any() else float("nan")
+            return f"{name}: finite={bool(finite.all())} max_abs={largest:.3e}"
+
+        details = "; ".join(
+            [
+                _describe("lhs", lhs_summed),
+                _describe("rhs", rhs_summed),
+                _describe("regulariser", reg_half),
+                _describe("posterior_mean", expected_zs),
+                "warm_start: none" if W0 is None else _describe("warm_start", W0),
+                "cg (iteration, pAp, rz, rr) first/last: " + repr(cg_trace[:3] + cg_trace[-3:]),
+            ]
+        )
+        logger.error("EM_step_half: NaN in W after M-step. %s", details)
+        raise ValueError(f"NaN in W after M-step ({details})")
 
     # ------------------------------------------------------------------
     # Log-likelihood (uses E-step LL with OLD W; recompute_ll is handled in EM loop)
