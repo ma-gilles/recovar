@@ -262,8 +262,10 @@ def E_M_step_batch_half(
         disc_type,
         z_prior_precision_diag,
     )
+    loading_precision = None
     if loading_cov_shell is not None:
-        H = H + _loading_covariance_latent_precision(ctf_squared_half, loading_cov_shell, image_shape).astype(H.dtype)
+        loading_precision = _loading_covariance_latent_precision(ctf_squared_half, loading_cov_shell, image_shape)
+        H = H + loading_precision.astype(H.dtype)
         if contrast_mode == "none":
             M_inv = jnp.linalg.inv(H + jnp.diag(z_prior_precision_diag)[None])
             expected_zs = jnp.einsum("bkl,bl->bk", M_inv, g - h)
@@ -304,6 +306,11 @@ def E_M_step_batch_half(
         marginal_ll_batch = result.marginal_ll
     if moments_out is not None:
         moments_out["second_moment_c"] = second_moment_c
+        # sum_i tr(D_i E[c^2 z z^T]_i), D_i = latent precision from the loading covariance: the
+        # number of loading parameters the data determine, as this E-step counted them.
+        moments_out["determined_parameters"] = (
+            0.0 if loading_precision is None else float(jnp.sum((loading_precision * second_moment_czz).real))
+        )
 
     # --- backprojection ---
     if compute_stats:
@@ -691,6 +698,22 @@ def _shell_averaged_loading_covariance(lhs_tri, reg_diag, volume_shape, image_sh
     return scale[None] * total / jnp.maximum(count, 1.0)[:, None, None]
 
 
+def _prior_penalty(W_half, reg_diag, volume_shape):
+    """``sum_xi sum_k Lambda_k(xi) |W_k(xi)|^2`` over the full Fourier grid.
+
+    ``W_half`` and ``reg_diag`` are ``(half_volume, q)``; Hermitian pairs are counted twice.
+    Fourier voxels whose prior variance is below 1e-12 of its maximum (the prior is zero there)
+    are left out.
+    """
+    half_shape = ftu.volume_shape_to_half_volume_shape(volume_shape)
+    weights = jnp.broadcast_to(
+        linalg.half_spectrum_last_axis_weights(volume_shape[-1])[None, None, :], half_shape
+    ).reshape(-1)
+    reg_diag = jnp.asarray(reg_diag)
+    reg = jnp.where(reg_diag < 1e12 * jnp.min(reg_diag), reg_diag, 0.0)
+    return float(jnp.sum(weights[:, None] * reg * jnp.abs(W_half) ** 2))
+
+
 def _loading_covariance_latent_precision(ctf_squared_half, loading_cov_shell, image_shape):
     """Latent precision contributed by the uncertainty of the loadings.
 
@@ -774,7 +797,9 @@ def EM_step_half(
     ``loading_cov_shell``: shell-averaged posterior covariance of the loadings from the previous
     M-step; makes the E-step variational (see :func:`E_M_step_batch_half`).
     ``extras_out``: optional dict; receives ``second_moment_c`` (``E[c^2 | y]`` per image, in the
-    order of the returned posteriors) and ``loading_cov_shell`` (the covariance implied by this
+    order of the returned posteriors), ``prior_amplitude_ratio`` (prior penalty of the returned W
+    over the number of parameters the data determined, None without ``loading_cov_shell``) and
+    ``loading_cov_shell`` (the covariance implied by this
     step's latent moments, for the next E-step).
 
     Parameters
@@ -827,6 +852,7 @@ def EM_step_half(
     second_moment_zs = []
     mean_cs = []
     second_moment_cs = []
+    determined_parameters = 0.0
     residual_power_sum = None
     n_images_total = 0
 
@@ -876,6 +902,7 @@ def EM_step_half(
                 moments_out=_moments,
             )
             second_moment_cs.append(np.array(_moments["second_moment_c"]))
+            determined_parameters += _moments["determined_parameters"]
             expected_zs.append(np.array(ez_batch))
             second_moment_zs.append(np.array(smz_batch))
             if residual_power_sum is None:
@@ -942,6 +969,12 @@ def EM_step_half(
             ref.image_shape,
             basis_size,
             _support_fraction_per_component(mask, masks, pc_mask_assignment, basis_size),
+        )
+        # MacKay's re-estimation factor for the amplitude of the W prior: penalty of the new
+        # loadings over the number of parameters the data determined in this E-step. None in
+        # the first iteration, where no loading covariance exists yet.
+        extras_out["prior_amplitude_ratio"] = (
+            _prior_penalty(W, reg_half, volume_shape) / determined_parameters if determined_parameters > 0 else None
         )
 
     if jnp.any(jnp.isnan(W)):
@@ -1360,7 +1393,9 @@ def EM(
         soft_penalty_lam: If >0, use soft mask penalty λ||(1-mask)*W||² in PCG M-step.
         loading_uncertainty: If True, the E-step is variational: the latent precision is averaged
             over the posterior of the loadings (shell-averaged covariance from the previous
-            M-step), and the contrast prior is N(1, s2) with s2 re-estimated every iteration
+            M-step), the amplitude of the W prior is re-estimated every iteration (prior penalty
+            over the number of parameters the data determine), and the contrast prior is
+            N(1, s2) with s2 re-estimated every iteration
             (``s2 = mean E[(c - 1)^2 | y]``) in place of the ``W *= mean(E[c])`` step. The W prior
             otherwise shrinks the scale of every component, the latents inflate to compensate
             and the contrast drifts above one. See docs/math/ppca_loading_uncertainty.md.
@@ -1436,6 +1471,7 @@ def EM(
     half_vs = ftu.volume_shape_to_half_volume_shape(vs)
 
     loading_cov_shell = None
+    prior_amplitude = 1.0
     for iter_i in range(EM_iter):
         # Contrast warmup: skip contrast for first few iters when random W
         # makes H >> I and causes contrast to collapse to the grid boundary.
@@ -1461,7 +1497,7 @@ def EM(
             mean_estimate,
             W,
             batch_size,
-            W_prior,
+            W_prior * prior_amplitude if loading_uncertainty else W_prior,
             disc_type_mean=disc_type_mean,
             disc_type=disc_type,
             recompute_ll=recompute_ll,
@@ -1486,6 +1522,14 @@ def EM(
             loading_cov_shell = _step_extras["loading_cov_shell"]
             if not bool(jnp.all(jnp.isfinite(loading_cov_shell))):
                 raise ValueError("non-finite posterior covariance of the loadings")
+            if iter_i >= contrast_warmup and _step_extras["prior_amplitude_ratio"] is not None:
+                # Re-estimate the amplitude of the W prior: at the fixed point the posterior second
+                # moment of the loadings matches the prior variance on average.
+                ratio = float(_step_extras["prior_amplitude_ratio"])
+                if not np.isfinite(ratio) or ratio <= 0:
+                    raise ValueError(f"invalid update of the W-prior amplitude: {ratio}")
+                prior_amplitude *= ratio
+                logger.info("  iter %d: W-prior amplitude set to %.4g (ratio %.4f)", iter_i, prior_amplitude, ratio)
 
         # ── Contrast renormalization ──────────────────────────────────────
         # W and c are not jointly identifiable: if E[c] drifts to c_bar,
@@ -1681,6 +1725,7 @@ def EM(
                     )
                     ll_sum_r += _llb
             _Wph = ftu.full_volume_to_half_volume(W_prior.T, vs).T if W_prior.shape[0] != W.shape[0] else W_prior
+            _Wph = _Wph * prior_amplitude
             neg_ll_data = float(-ll_sum_r.real)
             neg_ll_prior = float(jnp.linalg.norm(W / jnp.sqrt(_Wph + 1e-16)) ** 2)
             neg_ll_total = neg_ll_data + neg_ll_prior
@@ -1714,6 +1759,7 @@ def EM(
             "mean_c_bar": _mean_c_bar,
             "std_c": float(np.std(mean_c)) if _contrast_mode != "none" else 0.0,
             "contrast_prior_std": float(contrast_variance**0.5) if np.isfinite(contrast_variance) else float("inf"),
+            "prior_amplitude": float(prior_amplitude),
         }
         iteration_data.append(iter_info)
 

@@ -745,6 +745,38 @@ def test_E_M_step_batch_half_adds_the_loading_covariance_to_the_latent_precision
     np.testing.assert_allclose(np.asarray(out[3]).real, np.linalg.inv(np.eye(q)[None] + added), rtol=1e-4)
     # No contrast model: E[c^2 | y] = 1.
     np.testing.assert_array_equal(np.asarray(moments["second_moment_c"]), 1.0)
+    # Parameters the data determine, as counted by this E-step: sum_i tr(D_i E[z z^T]_i).
+    np.testing.assert_allclose(
+        moments["determined_parameters"],
+        np.sum(added * np.linalg.inv(np.eye(q)[None] + added)),
+        rtol=1e-4,
+    )
+
+
+def test_prior_penalty_is_the_full_grid_sum_without_the_voxels_where_the_prior_is_zero():
+    import recovar.core.fourier_transform_utils as ftu
+    from recovar.ppca import ppca as ppca_impl
+
+    volume_shape = (4, 4, 4)
+    rng = np.random.default_rng(3)
+    volumes = rng.normal(size=(2, *volume_shape)).astype(np.float32)
+    W_half = ftu.get_dft3_real(jnp.asarray(volumes)).reshape(2, -1).T
+    full_power = np.sum(np.abs(np.asarray(ftu.get_dft3(jnp.asarray(volumes)))) ** 2, axis=(1, 2, 3))
+
+    # Unit precision: the penalty is the power of each volume over the full Fourier grid.
+    reg = np.ones(W_half.shape, dtype=np.float32)
+    np.testing.assert_allclose(ppca_impl._prior_penalty(W_half, reg, volume_shape), full_power.sum(), rtol=1e-5)
+
+    # A component-dependent precision scales each component's power.
+    reg = np.ones(W_half.shape, dtype=np.float32) * np.array([2.0, 5.0], dtype=np.float32)
+    expected = 2.0 * full_power[0] + 5.0 * full_power[1]
+    np.testing.assert_allclose(ppca_impl._prior_penalty(W_half, reg, volume_shape), expected, rtol=1e-5)
+
+    # Where the prior variance is zero (precision 1e16) the voxel is left out. Index 0 of the
+    # packed layout is on the kz = 0 plane, so it counts once.
+    reg[0, 0] = 1e16
+    expected -= 2.0 * float(np.abs(np.asarray(W_half)[0, 0]) ** 2)
+    np.testing.assert_allclose(ppca_impl._prior_penalty(W_half, reg, volume_shape), expected, rtol=1e-5)
 
 
 def test_em_loading_uncertainty_learns_the_contrast_prior_and_does_not_rescale(monkeypatch):
@@ -761,10 +793,14 @@ def test_em_loading_uncertainty_learns_the_contrast_prior_and_does_not_rescale(m
     cov_shell = jnp.full((4, 2, 2), 0.5, dtype=jnp.float32)
     calls = []
 
-    def _fake_em_step_half(*_args, **kwargs):
+    def _fake_em_step_half(*args, **kwargs):
         calls.append(
             {k: kwargs[k] for k in ("contrast_mode", "contrast_mean", "contrast_variance", "loading_cov_shell")}
         )
+        calls[-1]["W_prior"] = np.asarray(args[4])
+        # The prior penalty is 1.5 times the number of determined parameters once an E-step has
+        # used a loading covariance (not in the first iteration).
+        kwargs["extras_out"]["prior_amplitude_ratio"] = None if len(calls) == 1 else 1.5
         # E[c | y] = 1.3 and E[c^2 | y] = 1.73 for the one image: E[(c - 1)^2 | y] = 0.13.
         kwargs["extras_out"]["second_moment_c"] = np.array([1.73], dtype=np.float32)
         kwargs["extras_out"]["loading_cov_shell"] = cov_shell
@@ -808,6 +844,12 @@ def test_em_loading_uncertainty_learns_the_contrast_prior_and_does_not_rescale(m
     np.testing.assert_allclose(iteration_data[-1]["contrast_prior_std"], 0.13**0.5, rtol=1e-5)
     # The loadings are not multiplied by the mean contrast.
     np.testing.assert_allclose(np.abs(np.asarray(W)), 1.0, atol=1e-5)
+    # The amplitude of the W prior is re-estimated from the warm-up on: iteration 3 hands a prior
+    # variance 1.5 times larger to iteration 4, which multiplies it by 1.5 again.
+    for call in calls[:4]:
+        np.testing.assert_allclose(call["W_prior"], 1.0)
+    np.testing.assert_allclose(calls[4]["W_prior"], 1.5)
+    np.testing.assert_allclose([row["prior_amplitude"] for row in iteration_data], [1, 1, 1, 1.5, 2.25])
 
 
 # ---------------------------------------------------------------------------
