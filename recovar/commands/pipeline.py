@@ -1174,8 +1174,19 @@ def _run_ppca_refinement(
     pcs_per_mask = [zdim_for_rest] * (len(focus_masks) - 1) + [latent_size]
     basis_size = int(sum(pcs_per_mask))
 
-    if getattr(args, "tilt_series", False):
-        raise ValueError("PPCA pipeline mode does not support --tilt-series yet")
+    # Tilt series: the EM gives the tilts of a particle one shared latent variable (and one
+    # contrast); see recovar.ppca.ppca._e_step_half_inner. Refinements that rebuild the latent
+    # spectrum image by image have no such grouping.
+    tilt_series = bool(getattr(dataset, "tilt_series_flag", False) or getattr(args, "tilt_series", False))
+    if tilt_series and (
+        int(getattr(args, "ppca_refitb_every", 0)) > 0
+        or int(getattr(args, "ppca_projcov_every", 0)) > 0
+        or bool(getattr(args, "ppca_projected_covariance", False))
+    ):
+        raise ValueError("PPCA projected-covariance and RefitB refinements do not support --tilt-series")
+    if tilt_series and bool(getattr(args, "ppca_embed_use_em_contrasts", False)):
+        # The EM posteriors are stored per image; the pipeline embedding is per particle.
+        raise ValueError("--ppca-embed-use-em-contrasts does not support --tilt-series")
 
     # Multi-mask support: components are grouped by mask, complement first, so that the
     # pipeline can drop the leading zdim_for_rest complement components after embedding.
@@ -1203,6 +1214,13 @@ def _run_ppca_refinement(
     elif resolution_option != "off":
         target_resolution = resolution_option
     source_size = dataset.grid_size
+    if tilt_series and target_resolution is not None:
+        # The reduced-box fitting stack is written as independent images, which would lose the
+        # particle grouping of the tilts.
+        if resolution_option != "auto":
+            raise ValueError("--ppca-downsample-resolution with an explicit resolution does not support --tilt-series")
+        logger.info("PPCA: tilt series are fitted at the pipeline box; the automatic fitting resolution is not applied.")
+        target_resolution = None
     target_size = ppca_downsample.fitting_box_size(source_size, dataset.voxel_size, target_resolution)
     fitting_voxel_size = float(dataset.voxel_size) * source_size / target_size
     if target_resolution is not None:

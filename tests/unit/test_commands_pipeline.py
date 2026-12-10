@@ -583,6 +583,97 @@ def test_run_ppca_refinement_fits_complement_components_and_knocks_out_the_mean(
     assert out["u_rescaled"].shape == (8, 5)
 
 
+def _tilt_ppca_call(monkeypatch, **arg_overrides):
+    """Call _run_ppca_refinement on a stub tilt-series dataset; returns (result, EM kwargs)."""
+    fake_dataset = SimpleNamespace(
+        volume_shape=(2, 2, 2), volume_size=8, grid_size=2, voxel_size=1.0, tilt_series_flag=True
+    )
+    mean = np.zeros(8, dtype=np.complex64)
+    means = SimpleNamespace(combined=mean, corrected0=mean, corrected1=mean)
+    options = SimpleNamespace(zs_dim_to_test=[2], contrast="none")
+    args = SimpleNamespace(
+        ppca_zdim=2,
+        ppca_contrast_mode="auto",
+        correct_contrast=False,
+        ppca_em_iters=2,
+        use_complement_mask=False,
+        ppca_projected_covariance=False,
+        ppca_downsample_resolution="auto",
+        tilt_series=True,
+        mask="mask.mrc",
+    )
+    for key, value in arg_overrides.items():
+        setattr(args, key, value)
+    em_calls = {}
+
+    def _fake_em(dataset, mean_estimate, W_init, W_prior, **kwargs):
+        em_calls["dataset"] = dataset
+        q = W_init.shape[1]
+        return (
+            np.ones((8, q), dtype=np.complex128),
+            np.arange(1, q + 1, dtype=np.float64),
+            np.ones((8, q), dtype=np.complex128),
+            np.zeros((1, q), dtype=np.float32),
+            np.tile(np.eye(q, dtype=np.float32), (1, 1, 1)),
+            [{"Iteration": 0}],
+            {"mean_c": np.array([1.0], dtype=np.float32)},
+        )
+
+    monkeypatch.setattr(
+        pipeline_cmd.ppca_prior_estimation,
+        "estimate_hybrid_shell_prior_from_data",
+        lambda dataset, mean_estimate, npc, volume_shape, batch_size: {"W_prior": np.ones((8, npc), dtype=np.float32)},
+    )
+    monkeypatch.setattr(pipeline_cmd.ppca_module, "EM", _fake_em)
+    monkeypatch.setattr(
+        pipeline_cmd, "_compute_embeddings", lambda *a, **k: tuple({2: np.zeros((1, 2), dtype=np.float32)} for _ in range(6))
+    )
+    # A measurable resolution would shrink the fitting box for single-particle data.
+    monkeypatch.setattr(pipeline_cmd.ppca_downsample, "masked_mean_resolution", lambda *a, **k: 8.0)
+    monkeypatch.setattr(pipeline_cmd.ppca_downsample, "fitting_box_size", lambda size, voxel, resolution: size if resolution is None else 1)
+
+    def _no_downsample(*a, **k):
+        raise AssertionError("tilt series must be fitted at the pipeline box")
+
+    monkeypatch.setattr(pipeline_cmd.ppca_downsample, "make_fitting_dataset", _no_downsample)
+    ones = np.ones((2, 2, 2), dtype=np.float32)
+    out = pipeline_cmd._run_ppca_refinement(
+        fake_dataset,
+        means,
+        ones,
+        options,
+        args,
+        batch_size=32,
+        gpu_memory=40,
+        covariance_options={"disc_type": "linear_interp", "disc_type_u": "linear_interp", "mask_images_in_proj": True},
+        focus_masks=[ones],
+        zdim_for_rest=20,
+        solvent_mask=ones,
+    )
+    return out, em_calls, fake_dataset
+
+
+def test_run_ppca_refinement_accepts_tilt_series_at_the_pipeline_box(monkeypatch):
+    out, em_calls, fake_dataset = _tilt_ppca_call(monkeypatch)
+    assert em_calls["dataset"] is fake_dataset
+    assert out["downsample"]["fitting_box_size"] == 2
+    assert out["downsample"]["target_resolution_angstrom"] is None
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"ppca_downsample_resolution": 12.0}, "explicit resolution does not support --tilt-series"),
+        ({"ppca_projected_covariance": True}, "do not support --tilt-series"),
+        ({"ppca_refitb_every": 1}, "do not support --tilt-series"),
+        ({"ppca_embed_use_em_contrasts": True}, "--ppca-embed-use-em-contrasts does not support --tilt-series"),
+    ],
+)
+def test_run_ppca_refinement_rejects_unsupported_tilt_series_options(monkeypatch, overrides, message):
+    with pytest.raises(ValueError, match=message):
+        _tilt_ppca_call(monkeypatch, **overrides)
+
+
 def test_standard_pipeline_passes_gpu_limit_to_predownsample(monkeypatch, tmp_path):
     captured = {}
 

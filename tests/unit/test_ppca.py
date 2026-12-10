@@ -465,6 +465,114 @@ def test_E_M_step_batch_half_no_stats():
     assert np.isfinite(float(ll.real))
 
 
+def _run_e_step_no_stats(d, **kwargs):
+    from recovar.ppca.ppca import E_M_step_batch_half, _tri_size
+
+    lhs_init = jnp.zeros((d["half_volume_size"], _tri_size(d["basis_size"])), dtype=np.float32)
+    rhs_init = jnp.zeros((d["half_volume_size"], d["basis_size"]), dtype=np.complex64)
+    return E_M_step_batch_half(
+        d["images_half"], lhs_init, rhs_init, d["mean_full"], d["W_half"], d["CTF_params"],
+        d["rotation_matrices"], d["translations"], d["image_shape"], d["volume_shape"], d["grid_size"],
+        d["voxel_size"], d["noise_variance_half"], d["ctf_evaluator"], compute_ll=True, compute_stats=False,
+        **kwargs,
+    )  # fmt: skip
+
+
+def _per_image_statistics(d):
+    from recovar.ppca.ppca import _e_step_half_inner
+
+    out = _e_step_half_inner(
+        jnp.asarray(d["images_half"]), jnp.asarray(d["mean_full"]), jnp.asarray(d["W_half"]), d["CTF_params"],
+        d["rotation_matrices"], d["translations"], d["voxel_size"], d["noise_variance_half"], d["image_shape"],
+        d["volume_shape"], d["ctf_evaluator"], True, "cubic", "linear_interp",
+        jnp.ones(d["basis_size"], dtype=np.float32),
+    )  # fmt: skip
+    return [np.asarray(x, dtype=np.float64) for x in out[7:13]]  # H, g, h, t, nu, y_norm_sq
+
+
+def test_E_M_step_batch_half_groups_share_one_latent():
+    """Tilt series: the images of one particle share a latent, whose posterior uses the summed statistics."""
+    rng = np.random.default_rng(7)
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=6, basis_size=2)
+    group_ids = np.array([0, 0, 0, 1, 1, 2], dtype=np.int32)
+
+    _, _, ez, smz, ll, _, mean_c, _, _, _ = _run_e_step_no_stats(d, group_ids=group_ids)
+    ez, smz = np.asarray(ez, dtype=np.float64), np.asarray(smz, dtype=np.float64)
+
+    H, g, h, _t, _nu, _y = _per_image_statistics(d)
+    for group in range(3):
+        members = group_ids == group
+        precision = H[members].sum(0) + np.eye(2)
+        expected = np.linalg.solve(precision, (g[members] - h[members]).sum(0))
+        second = np.linalg.inv(precision) + np.outer(expected, expected)
+        for image in np.flatnonzero(members):
+            np.testing.assert_allclose(ez[image], expected, rtol=2e-4, atol=1e-5)
+            np.testing.assert_allclose(smz[image], second, rtol=2e-4, atol=1e-5)
+    np.testing.assert_array_equal(np.asarray(mean_c), 1.0)
+    assert np.isfinite(float(ll.real))
+
+    # One image per group is the single-particle E-step.
+    _, _, ez_single, smz_single, ll_single, *_ = _run_e_step_no_stats(d)
+    _, _, ez_own, smz_own, ll_own, *_ = _run_e_step_no_stats(d, group_ids=np.arange(6, dtype=np.int32))
+    np.testing.assert_allclose(np.asarray(ez_own), np.asarray(ez_single), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(smz_own), np.asarray(smz_single), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(float(ll_own.real), float(ll_single.real), rtol=1e-5)
+    # Sharing a latent changes the answer.
+    assert not np.allclose(ez, np.asarray(ez_single), rtol=1e-2)
+
+
+def test_E_M_step_batch_half_groups_share_one_contrast():
+    """With a contrast model, a group gets one contrast posterior from its summed statistics."""
+    from recovar.ppca import contrast_posterior
+
+    rng = np.random.default_rng(8)
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=5, basis_size=2)
+    group_ids = np.array([0, 0, 1, 1, 1], dtype=np.int32)
+    nodes, weights = contrast_posterior.make_contrast_quadrature(rule="gauss_legendre", interval=(0.0, 2.0))
+    kwargs = dict(contrast_mode="marginalize", contrast_grid=jnp.asarray(nodes), contrast_weights=jnp.asarray(weights))
+
+    _, _, ez, _, _, _, mean_c, marginal_ll, _, _ = _run_e_step_no_stats(d, group_ids=group_ids, **kwargs)
+
+    stats = _per_image_statistics(d)
+    summed = [np.stack([x[group_ids == k].sum(0) for k in range(2)]).astype(np.float32) for x in stats]
+    reference = contrast_posterior.solve_latent_posterior(
+        H=jnp.asarray(summed[0]), g=jnp.asarray(summed[1]), h=jnp.asarray(summed[2]), t=jnp.asarray(summed[3]),
+        nu=jnp.asarray(summed[4]), y_norm_sq=jnp.asarray(summed[5]), lambdas=jnp.ones(2), contrast_mode="marginalize",
+        contrast_nodes=jnp.asarray(nodes), contrast_weights=jnp.asarray(weights), contrast_mean=1.0,
+        contrast_variance=np.inf,
+    )  # fmt: skip
+    np.testing.assert_allclose(np.asarray(mean_c), np.asarray(reference.mean_c)[group_ids], rtol=2e-3, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(ez), np.asarray(reference.mean_z)[group_ids], rtol=2e-3, atol=1e-4)
+    np.testing.assert_allclose(float(marginal_ll), float(np.sum(reference.marginal_ll)), rtol=1e-4)
+
+
+def test_iter_processed_batches_half_groups_tilts_by_particle():
+    from recovar.ppca import ppca as ppca_impl
+
+    class _Dataset:
+        tilt_series_flag = True
+
+        def __init__(self):
+            self.calls = []
+
+        def iter_batches(self, batch_size, **kwargs):
+            self.calls.append((batch_size, kwargs))
+            yield (np.zeros((5, 4)), "rot", "trans", "ctf", None, np.array([7, 7, 3, 3, 3]), np.arange(5))
+
+        def process_images_half(self, batch, apply_image_mask):
+            return batch
+
+    dataset = _Dataset()
+    (batch,) = list(ppca_impl._iter_processed_batches_half(dataset, 200))
+    assert dataset.calls == [(200, {"by_image": False, "pack_groups": True})]
+    np.testing.assert_array_equal(batch[5], [1, 1, 0, 0, 0])
+
+    dataset.tilt_series_flag = False
+    (batch,) = list(ppca_impl._iter_processed_batches_half(dataset, 200))
+    assert dataset.calls[-1] == (200, {"by_image": True, "pack_groups": False})
+    assert batch[5] is None
+
+
 def test_em_return_posterior_info_exposes_mean_c(monkeypatch):
     from recovar.ppca import ppca as ppca_impl
 
