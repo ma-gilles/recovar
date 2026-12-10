@@ -462,44 +462,26 @@ def test_resolve_ppca_pcs_per_mask_keeps_ppca_zdim_as_the_focus_size():
         resolve(SimpleNamespace(ppca_pcs_per_mask="0,10"), 2, 10, 20)
 
 
-def test_knock_out_mean_from_ppca_basis_removes_the_mean_per_mask_block():
-    """Each mask's components end up orthogonal to the masked mean and confined to their mask."""
-    from recovar.core import fourier_transform_utils as ftu
+def test_em_posteriors_are_returned_in_dataset_image_order():
+    """ppca.EM returns per-image rows half-set by half-set; the embedding outputs are per dataset image."""
+    dataset = SimpleNamespace(halfset_indices=[np.array([3, 0]), np.array([1, 4, 2])])
+    em_order = np.array([3, 0, 1, 4, 2])
+    contrasts = 10.0 + em_order  # the value stored for an image identifies that image
+    coords = np.stack([em_order, -em_order], axis=1).astype(np.float32)
 
-    shape = (8, 8, 8)
-    rng = np.random.default_rng(0)
-    mean_real = rng.normal(size=shape).astype(np.float32)
-    left = np.zeros(shape, dtype=np.float32)
-    left[:4] = 1.0
-    right = 1.0 - left
-    # Two components per mask, each carrying a large share of the masked mean.
-    blocks = []
-    for mask in (left, right):
-        for _ in range(2):
-            blocks.append((rng.normal(size=shape).astype(np.float32) + 3.0 * mean_real) * mask)
-    u = np.stack([np.asarray(ftu.get_dft3(b)).reshape(-1) for b in blocks], axis=1).astype(np.complex64)
-    eigenvalues = np.array([4.0, 2.0, 3.0, 1.0], dtype=np.float32)
-    mean = np.asarray(ftu.get_dft3(mean_real)).reshape(-1).astype(np.complex64)
-    means = SimpleNamespace(combined=mean, corrected0reg=mean, corrected1reg=mean)
-    args = SimpleNamespace(use_reg_mean_in_contrast=False)
+    contrasts_out, coords_out = pipeline_cmd._em_posteriors_in_dataset_order(dataset, contrasts, coords)
 
-    u_out, s_out = pipeline_cmd._knock_out_mean_from_ppca_basis(u, eigenvalues, means, [left, right], [2, 2], shape, args, 4)
-
-    assert u_out.shape == u.shape and s_out.shape == eigenvalues.shape
-    real = np.stack([np.asarray(ftu.get_idft3(u_out[:, k].reshape(shape))).real for k in range(4)])
-    for k, (mask, other) in enumerate([(left, right), (left, right), (right, left), (right, left)]):
-        masked_mean = mean_real * mask
-        cosine = np.sum(real[k] * masked_mean) / (np.linalg.norm(real[k]) * np.linalg.norm(masked_mean))
-        assert abs(cosine) < 1e-4
-        assert np.linalg.norm(real[k] * other) < 1e-4 * np.linalg.norm(real[k])
-    before = np.stack([np.asarray(ftu.get_idft3(u[:, k].reshape(shape))).real for k in range(4)])
-    cosine_before = np.sum(before[0] * mean_real * left) / (np.linalg.norm(before[0]) * np.linalg.norm(mean_real * left))
-    assert abs(cosine_before) > 0.5
+    np.testing.assert_array_equal(contrasts_out, 10.0 + np.arange(5))
+    np.testing.assert_array_equal(coords_out[:, 0], np.arange(5))
+    with pytest.raises(ValueError, match="per-image rows"):
+        pipeline_cmd._em_posteriors_in_dataset_order(dataset, contrasts[:4])
+    overlapping = SimpleNamespace(halfset_indices=[np.array([0, 1]), np.array([1, 2])])
+    with pytest.raises(ValueError, match="exactly once"):
+        pipeline_cmd._em_posteriors_in_dataset_order(overlapping, contrasts[:4])
 
 
-def test_run_ppca_refinement_fits_complement_components_and_knocks_out_the_mean(monkeypatch):
-    """--use-complement-mask: zdim_for_rest + ppca_zdim components, complement block first, and the
-    mean is removed from the basis before the embedding estimates contrast."""
+def test_run_ppca_refinement_fits_complement_components(monkeypatch):
+    """--use-complement-mask: zdim_for_rest + ppca_zdim components, complement block first."""
     shape = (2, 2, 2)
     fake_dataset = SimpleNamespace(volume_shape=shape, volume_size=8, grid_size=2, voxel_size=1.0)
     mean = np.arange(1, 9, dtype=np.complex64)
@@ -540,17 +522,12 @@ def test_run_ppca_refinement_fits_complement_components_and_knocks_out_the_mean(
             {"mean_c": np.array([1.0], dtype=np.float32)},
         )
 
-    def _fake_knock_out(u_full, eigenvalues, means_, masks, pcs_per_mask, volume_shape, args_, vol_batch_size):
-        calls["knock_out"] = (u_full.shape, list(pcs_per_mask), len(masks))
-        return u_full * 2, eigenvalues * 3
-
     def _fake_compute_embeddings(means_, u, s, dataset, volume_mask, options_, gpu_memory, focus_masks, rest, args_):
         calls["embed"] = (u["rescaled"].copy(), s["rescaled"].copy(), np.asarray(volume_mask).copy(), rest)
         return tuple({2: np.zeros((1, 5), dtype=np.float32)} for _ in range(6))
 
     monkeypatch.setattr(pipeline_cmd.ppca_prior_estimation, "estimate_hybrid_shell_prior_from_data", _fake_prior)
     monkeypatch.setattr(pipeline_cmd.ppca_module, "EM", _fake_em)
-    monkeypatch.setattr(pipeline_cmd, "_knock_out_mean_from_ppca_basis", _fake_knock_out)
     monkeypatch.setattr(pipeline_cmd, "_compute_embeddings", _fake_compute_embeddings)
 
     out = pipeline_cmd._run_ppca_refinement(
@@ -565,21 +542,18 @@ def test_run_ppca_refinement_fits_complement_components_and_knocks_out_the_mean(
         focus_masks=[complement, focus],
         zdim_for_rest=3,
         solvent_mask=solvent,
-        vol_batch_size=4,
     )
 
     assert calls["prior_npc"] == 5
     np.testing.assert_array_equal(calls["em_kwargs"]["pc_mask_assignment"], [0, 0, 0, 1, 1])
     assert calls["em_kwargs"]["masks"].shape == (2, *shape)
-    assert calls["knock_out"] == ((8, 5), [3, 2], 2)
     embedded_u, embedded_s, embedding_mask, rest = calls["embed"]
-    np.testing.assert_allclose(embedded_u, 2 * np.ones((8, 5)))
-    np.testing.assert_allclose(embedded_s, 3 * np.arange(1, 6))
+    np.testing.assert_allclose(embedded_u, np.ones((8, 5)))
+    np.testing.assert_allclose(embedded_s, np.arange(1, 6))
     np.testing.assert_array_equal(embedding_mask, solvent)  # whole molecule, not the focus mask
     assert rest == 3
     assert out["basis_size"] == 5 and out["latent_size"] == 2 and out["pcs_per_mask"] == [3, 2]
-    assert out["mean_knocked_out"] is True
-    np.testing.assert_allclose(out["s_rescaled"], 3 * np.arange(1, 6))
+    np.testing.assert_allclose(out["s_rescaled"], np.arange(1, 6))
     assert out["u_rescaled"].shape == (8, 5)
 
 

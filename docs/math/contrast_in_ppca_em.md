@@ -108,24 +108,6 @@ When $c = 1$: $E[cz] = E[z]$, $E[c^2z] = E[z]$, $E[c^2zz^T] = E[zz^T]$,
 and the two RHS terms combine to $\text{backproject}(\mathrm{CTF} \cdot (\tilde y - \tilde P\mu) \cdot E[z]^*)$
 — identical to the original code.
 
-## Mean direction and the contrast embedding
-
-A contrast change moves an image along the projected mean, $c\,P\mu$. A loading with
-weight along $\mu$ moves it the same way, so a per-image contrast and that component's
-coordinate cannot be told apart. The EM marginalizes the contrast but does not constrain the
-loadings, and on synthetic data with contrast the fitted components overlap the masked mean
-(cosine up to 0.9).
-
-With `--correct-contrast` the pipeline re-estimates one contrast per image when it embeds the
-images in the PPCA basis. Before that embedding it removes the masked mean from the basis, as
-it does for covariance components (paper S3.2): each mask's block of components is
-orthogonalized against the mean inside that mask and re-orthonormalized. Two consequences:
-
-- heterogeneity that lies along the mean, such as a change in overall occupancy, is not
-  represented when contrast correction is on, for PPCA as for the covariance estimator;
-- the step is skipped with `--ppca-embed-use-em-contrasts`, which keeps the EM's own
-  contrast and latent posteriors.
-
 ## Tilt series
 
 For cryo-ET the EM treats every tilt image as an independent sample with its own latent and
@@ -154,7 +136,6 @@ projected-covariance and RefitB refinements.
 | Backprojection | `recovar/ppca/ppca.py:E_M_step_batch_half` |
 | Cubic mean preparation | `recovar/ppca/ppca.py:_prepare_mean_estimate_for_slicing` |
 | Eigenvalue / warmup | `recovar/ppca/ppca.py:EM` (loop body) |
-| Mean removal before the contrast embedding | `recovar/commands/pipeline.py:_knock_out_mean_from_ppca_basis`, `recovar/heterogeneity/principal_components.py:knock_out_mean_component_2` |
 | EM threading | `recovar/ppca/ppca.py:EM_step_half` |
 | Tilt-series batching | `recovar/ppca/ppca.py:_iter_processed_batches_half` |
 | Tilt-series option checks | `recovar/commands/pipeline.py:_run_ppca_refinement` |
