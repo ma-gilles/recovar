@@ -259,3 +259,54 @@ class TestPipelineWiring:
         nodes, weights = _resolve_ppca_contrast_grid("none")
         assert nodes is None
         assert weights is None
+
+
+class TestMeanProjection:
+    """Loadings are kept orthogonal to the masked mean when contrast is modelled."""
+
+    def test_project_mean_out_of_loadings(self):
+        from recovar.core import fourier_transform_utils as ftu
+        from recovar.ppca import ppca
+
+        shape = (8, 8, 8)
+        rng = np.random.default_rng(1)
+        mean_real = rng.normal(size=shape).astype(np.float32)
+        left = np.zeros(shape, dtype=np.float32)
+        left[:4] = 1.0
+        masks = np.stack([left, 1.0 - left])
+        assignment = np.array([0, 0, 1], dtype=np.int32)
+        mean_fourier = np.asarray(ftu.get_dft3(mean_real)).reshape(-1)
+
+        directions = ppca._mean_directions_per_component(mean_fourier, shape, None, masks, assignment, 3)
+        assert directions.shape == (3, 512)
+        np.testing.assert_allclose(np.linalg.norm(directions, axis=1), 1.0, rtol=1e-5)
+        np.testing.assert_allclose(directions[0], directions[1])
+        assert np.abs(directions[2].reshape(shape)[:4]).max() == 0.0
+
+        W_real = np.stack([(rng.normal(size=shape) + 2.0 * mean_real) * masks[k] for k in assignment]).astype(np.float32)
+        W_half = np.asarray(ftu.get_dft3_real(W_real)).reshape(3, -1).T
+        out = ppca._project_mean_out_of_loadings(W_half, directions, shape)
+        assert out.shape == W_half.shape and out.dtype == W_half.dtype
+        half_shape = ftu.volume_shape_to_half_volume_shape(shape)
+        out_real = np.asarray(ftu.get_idft3_real(np.asarray(out).T.reshape(3, *half_shape), shape)).reshape(3, -1)
+        before = np.abs(np.sum(W_real.reshape(3, -1) * directions, axis=1))
+        after = np.abs(np.sum(out_real * directions, axis=1))
+        assert before.min() > 1.0
+        assert after.max() < 1e-4 * before.min()
+        # Only the mean direction is removed.
+        expected = W_real.reshape(3, -1) - directions * np.sum(W_real.reshape(3, -1) * directions, axis=1, keepdims=True)
+        np.testing.assert_allclose(out_real, expected, atol=1e-4)
+
+    def test_single_mask_uses_the_volume_mask(self):
+        from recovar.core import fourier_transform_utils as ftu
+        from recovar.ppca import ppca
+
+        shape = (4, 4, 4)
+        mean_real = np.arange(64, dtype=np.float32).reshape(shape) + 1.0
+        mask = np.zeros(shape, dtype=np.float32)
+        mask[1:3] = 1.0
+        mean_fourier = np.asarray(ftu.get_dft3(mean_real)).reshape(-1)
+        directions = ppca._mean_directions_per_component(mean_fourier, shape, mask, None, None, 2)
+        expected = (mean_real * mask).reshape(-1)
+        np.testing.assert_allclose(directions[0], expected / np.linalg.norm(expected), rtol=1e-4, atol=1e-6)
+        np.testing.assert_allclose(directions[1], directions[0])

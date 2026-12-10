@@ -881,6 +881,36 @@ def batch_unvec(x):
     return x.reshape(-1, n, n).swapaxes(-1, -2)
 
 
+def _mean_directions_per_component(mean_fourier, volume_shape, volume_mask, masks, pc_mask_assignment, basis_size):
+    """Unit real-space mean direction for each component, restricted to that component's mask.
+
+    Returns an array of shape ``(basis_size, volume_size)``.
+    """
+    vol_size = int(np.prod(volume_shape))
+    mean_real = np.asarray(ftu.get_idft3(np.asarray(mean_fourier).reshape(volume_shape))).real.reshape(-1)
+    if masks is not None and pc_mask_assignment is not None:
+        supports = np.asarray(masks).reshape(len(masks), vol_size)[np.asarray(pc_mask_assignment)] > 0.5
+    else:
+        supports = np.broadcast_to(np.asarray(volume_mask).reshape(1, vol_size) > 0.5, (basis_size, vol_size))
+    directions = (supports * mean_real[None, :]).astype(np.float64)
+    norms = np.linalg.norm(directions, axis=1, keepdims=True)
+    return (directions / np.where(norms > 0, norms, 1.0)).astype(np.float32)
+
+
+def _project_mean_out_of_loadings(W_half, mean_directions, volume_shape):
+    """Remove from each loading its component along the (masked) mean volume.
+
+    With a per-image contrast the model is ``c * P(mean + W z)``: a loading along the mean is
+    interchangeable with the contrast, so that direction is fixed to zero (paper S3.2).
+    """
+    half_vs = ftu.volume_shape_to_half_volume_shape(volume_shape)
+    q = W_half.shape[1]
+    W_real = np.asarray(ftu.get_idft3_real(jnp.asarray(W_half).T.reshape(q, *half_vs), volume_shape)).reshape(q, -1)
+    W_real = W_real - mean_directions * np.sum(W_real * mean_directions, axis=1, keepdims=True)
+    W_out = ftu.get_dft3_real(jnp.asarray(W_real.reshape(q, *volume_shape)))
+    return jnp.asarray(W_out).reshape(q, -1).T.astype(W_half.dtype)
+
+
 def _orthonormalize_W_to_basis(W_half, volume_shape):
     """Orthonormalise a half-Fourier loading matrix in real space.
 
@@ -1231,6 +1261,14 @@ def EM(
     # spline coefficients once per step, outside the per-batch loops.
     mean_estimate_raw = mean_estimate
 
+    # With a contrast model, loadings are kept orthogonal to the mean (see
+    # _project_mean_out_of_loadings).
+    mean_directions = None
+    if contrast_mode != "none":
+        mean_directions = _mean_directions_per_component(
+            mean_estimate, volume_shape, volume_mask, masks, pc_mask_assignment, basis_size
+        )
+
     # PCG warmstart state
     _W_prev_real = None
 
@@ -1306,6 +1344,9 @@ def EM(
             if abs(c_bar - 1.0) > 1e-3:
                 W = W * c_bar
                 logger.info("  iter %d: E[c]=%.4f, rescaled W by c_bar to enforce identifiability", iter_i, c_bar)
+
+        if mean_directions is not None:
+            W = _project_mean_out_of_loadings(W, mean_directions, volume_shape)
 
         # ── Noise update ──────────────────────────────────────────────────
         # Update radial noise from the c=1 whitened residual power spectrum.
