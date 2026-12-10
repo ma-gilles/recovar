@@ -310,6 +310,23 @@ def test_get_split_tilt_indices_with_ntilts_uses_global_acquisition_rank(tmp_pat
     np.testing.assert_array_equal(kept, np.array([1], dtype=np.int32))
 
 
+def test_halfset_split_with_ntilts_ranks_warp_tilts_per_particle(tmp_path):
+    """A Warp STAR file has no pre-exposure column; --ntilts must use the Warp ranking the loader uses."""
+    import argparse
+
+    star_path = _make_tilt_fixture(tmp_path)
+    df = starfile.StarFile.load(str(star_path)).df.drop(columns=["_rlnMicrographPreExposure"])
+    warp_star = tmp_path / "warp_particles.star"
+    starfile.write_star(str(warp_star), data=df)
+
+    args = argparse.Namespace(
+        particles=str(warp_star), tilt_series=True, tilt_series_ctf="warp", datadir=str(tmp_path), ntilts=1, halfsets=None
+    )
+    kept = np.sort(np.concatenate(halfsets.resolve_halfset_indices(args)))
+    # One image per particle: the one with the highest B-factor (gB row 0, gA row 1, gC row 2).
+    np.testing.assert_array_equal(kept, np.array([0, 1, 2], dtype=np.int32))
+
+
 def test_particle_subset_max_tilts_matches_parent_counts(tmp_path):
     star_path = _make_tilt_fixture(tmp_path)
     ds = cryo_dataset.TiltSeriesDataset(

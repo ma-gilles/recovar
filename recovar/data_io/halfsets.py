@@ -181,15 +181,18 @@ def get_split_tilt_indices(
     ntilts=None,
     datadir=None,
     particle_halfset_indices_file=None,
+    tilt_file_option="relion5",
 ):
     """Split a tilt-series dataset into two halfsets (image indices).
 
     Supports optional filtering by image/particle indices and precomputed splits.
+    ``tilt_file_option`` ("relion5" or "warp") is the tilt ranking used by ``ntilts``.
     """
     index_map = TiltSeriesOriginalIndexMap.from_particles_file(
         particles_file,
         datadir=datadir,
         ntilts=ntilts,
+        tilt_file_option=tilt_file_option,
     )
 
     def _sanitize_particle_ids(values, *, name, allowed_particles=None):
@@ -390,6 +393,8 @@ def resolve_halfset_indices(args):
     tilt_ind_file = getattr(args, "tilt_ind", None)
     ntilts = getattr(args, "ntilts", None)
     n_images = getattr(args, "n_images", None) or -1
+    # Same ranking as the dataset loader, so --ntilts keeps the images the loader will keep.
+    tilt_file_option = "warp" if getattr(args, "tilt_series_ctf", None) == "warp" else "relion5"
 
     if args.halfsets is None:
         n_total_from_star = None
@@ -414,6 +419,7 @@ def resolve_halfset_indices(args):
                 tilt_ind_file=tilt_ind_file,
                 ntilts=ntilts,
                 datadir=datadir,
+                tilt_file_option=tilt_file_option,
             )
         else:
             halfsets = get_split_indices(
@@ -434,6 +440,7 @@ def resolve_halfset_indices(args):
                 ntilts=ntilts,
                 datadir=datadir,
                 particle_halfset_indices_file=args.halfsets,
+                tilt_file_option=tilt_file_option,
             )
         else:
             halfsets = load_index_like(args.halfsets)
