@@ -134,6 +134,13 @@ near one and `contrast_prior_std` near the spread of the true contrasts.
 - A component of the heterogeneity along the mean volume is not separable from
   contrast by any estimator of this model; the split between the two is set by
   the priors.
+- The covariance term is approximate. Against the exact posterior of $W$ in a small dense
+  model (Fourier slices with trilinear interpolation, unit noise, $q=1$), the added precision
+  $\sum_p \mathrm{Cov}(W)(R_i p)$ from the lumped, shell-averaged covariance is too large by a
+  factor 1.3 to 3 when the components fill the box (largest where the prior dominates; the
+  limit is the squared norm of the interpolation kernel, $(2/3)^3$), and within a factor 0.6
+  to 1.4 of the exact value when they are restricted to a support of 8% to 26% of the box.
+  This is why `trace_Cz` ends below $q$ without a mask and above $q$ with one.
 - The amplitude of the prior on $W$ is not re-estimated. With the variational
   E-step the latent trace reaches $q$ only if that amplitude is calibrated: at a
   fixed point

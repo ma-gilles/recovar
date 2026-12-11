@@ -700,6 +700,41 @@ def test_loading_covariance_latent_precision_weights_each_shell_by_the_ctf_power
     np.testing.assert_allclose(added[1], 0.5 * block, rtol=1e-6)
 
 
+def test_loading_covariance_latent_precision_matches_the_expectation_over_loadings_on_the_full_image():
+    """Independent reference on the full image grid: draw the slices of the loadings with the
+    shell covariance and average their Gram matrix; nothing of the half-image layout is used."""
+    from recovar.core import fourier_transform_utils as ftu
+    from recovar.ppca import ppca as ppca_impl
+
+    image_shape = (8, 8)
+    n_shells = ppca_impl._n_loading_covariance_shells(image_shape)
+    rng = np.random.default_rng(3)
+    factors = rng.normal(size=(n_shells, 2, 2))
+    cov_shell = np.einsum("sik,sjk->sij", factors, factors).astype(np.float32)
+
+    # CTF^2 / sigma^2 of a real image is unchanged by p -> -p.
+    freq = np.asarray(ftu.get_k_coordinate_of_each_pixel(image_shape, voxel_size=1.0, scaled=False)).reshape(-1, 2)
+    radius = np.linalg.norm(freq, axis=-1)
+    angle = np.arctan2(freq[:, 1], freq[:, 0])
+    ctf_squared_full = (1.0 + 0.5 * np.cos(0.7 * radius)) * (1.0 + 0.3 * np.cos(2.0 * angle))
+    shell = np.clip(np.round(radius).astype(int), 0, n_shells - 1)
+
+    # E[W^H C^2 W] - E[W]^H C^2 E[W] for slices w(p) with Cov(w(p)) = cov_shell[shell(p)], by Monte Carlo
+    # on the full grid (real loadings in real space: w(-p) = conj(w(p)), which leaves |.|^2 sums alone).
+    chol = np.linalg.cholesky(cov_shell.astype(np.float64) + 1e-9 * np.eye(2))
+    n_draws = 20000
+    draws = np.einsum("pik,npk->npi", chol[shell], rng.normal(size=(n_draws, radius.size, 2)))
+    monte_carlo = np.einsum("p,npi,npj->ij", ctf_squared_full, draws, draws) / n_draws
+    exact = np.einsum("p,pij->ij", ctf_squared_full, cov_shell[shell].astype(np.float64))
+    np.testing.assert_allclose(monte_carlo, exact, rtol=0.03)
+
+    ctf_squared_half = ftu.full_image_to_half_image(jnp.asarray(ctf_squared_full, dtype=jnp.float32)[None], image_shape)
+    added = np.asarray(
+        ppca_impl._loading_covariance_latent_precision(ctf_squared_half, jnp.asarray(cov_shell), image_shape)
+    )
+    np.testing.assert_allclose(added[0], exact, rtol=1e-5)
+
+
 def test_E_M_step_batch_half_adds_the_loading_covariance_to_the_latent_precision():
     """With zero mean loadings the latent posterior is N(0, (I + added precision)^-1)."""
     from recovar.ppca import ppca as ppca_impl

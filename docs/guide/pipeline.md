@@ -82,6 +82,7 @@ Instructions below are tabbed for the **CLI** and the **GUI**. [How to launch th
     | `--downsample D` | 256 | Downsample images to box size D before processing (pre-downsamples to disk). Skipped automatically if images are already at or below this size |
     | `--no-downsample` | — | Skip image downsampling before mean reconstruction |
     | `--ppca-downsample-resolution ANGSTROMS` | `auto` | With `--use-ppca`, fit PPCA at the solvent-masked mean half-map FSC at 0.143. Pass a target in Å, such as `8`, or pass `off` to fit at the pipeline box size |
+    | `--ppca-loading-uncertainty` | False | With `--use-ppca --correct-contrast`: account for the uncertainty of the PPCA components when estimating per-image coordinates and contrast, which removes most of the upward bias of the estimated contrast. Combine with `--ppca-embed-use-em-contrasts`. Experimental; single-particle data only for the combined form |
     | `--poses` | Auto | Poses file (`.pkl`). Auto-extracted from `.star`/`.cs` |
     | `--ctf` | Auto | CTF file (`.pkl`). Auto-extracted from `.star`/`.cs` |
     | `--focus-mask` | None | Focus mask for targeted heterogeneity |
