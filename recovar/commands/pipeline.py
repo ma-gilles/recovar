@@ -1300,7 +1300,7 @@ def _run_ppca_refinement(
         prior_info = ppca_prior_estimation.estimate_hybrid_shell_prior_from_data(
             fit_dataset, fit_mean, basis_size, fit_dataset.volume_shape, batch_size
         )
-        if options.ignore_zero_frequency:
+        if getattr(options, "ignore_zero_frequency", False):
             # The prior describes the volume and is estimated with the measured noise; only the fit
             # ignores the zero frequency, as the embedding does.
             logger.warning("ignore_zero_frequency is ON: inflating DC noise by 1e16 for the PPCA fit.")

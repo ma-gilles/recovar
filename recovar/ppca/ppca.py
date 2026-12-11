@@ -1215,6 +1215,18 @@ def _refitb_compute_Gi_hi_from_U_real(
     return G_all, h_all
 
 
+def _refitb_coordinate_change(s_before, Vt_before, R_refit, s_refit, eps=1e-30):
+    """Map latent coordinates of ``W = U diag(sqrt(s_before)) Vt_before`` to those of the refitted loadings.
+
+    The refit replaces ``W`` by ``(U R_refit) diag(sqrt(s_refit))``. ``W z`` is unchanged for
+    ``z' = diag(1 / sqrt(s_refit)) R_refit^T diag(sqrt(s_before)) Vt_before z``.
+    """
+    scale_before = np.sqrt(np.maximum(np.asarray(s_before, dtype=np.float64), 0.0))
+    scale_refit = np.sqrt(np.maximum(np.asarray(s_refit, dtype=np.float64), eps))
+    R = np.asarray(R_refit, dtype=np.float64)
+    return (R.T * scale_before[None, :]) @ np.asarray(Vt_before, dtype=np.float64) / scale_refit[:, None]
+
+
 def _refitb_em_steps(G_all, h_all, B_init, n_inner_iters=3, eps=1e-8, B_prior=None, kappa=0.0):
     """A few EM iterations on B in a fixed span.
 
@@ -1596,7 +1608,7 @@ def EM(
         # where R diagonalises B. This puts the spectrum on a per-image
         # posterior-moment basis instead of a projected-data-covariance basis.
         if refitb_every > 0 and iter_i >= refitb_start and (iter_i - refitb_start) % refitb_every == 0:
-            U_real, s_em_rb, _ = _orthonormalize_W_to_basis(W, vs)
+            U_real, s_em_rb, Vt_rb = _orthonormalize_W_to_basis(W, vs)
             q_rb = U_real.shape[0]
             vol_size = int(np.prod(vs))
             voxel_size = float(getattr(experiment_dataset, "voxel_size", 1.0))
@@ -1644,6 +1656,11 @@ def EM(
             W_full_rb_grid = W_full_rb.T.reshape(q_rb, *vs)
             W_half_rb_grid = ftu.full_volume_to_half_volume(W_full_rb_grid, vs)
             W = jnp.array(np.asarray(W_half_rb_grid).reshape(q_rb, -1).T)
+            # The posteriors of this iteration are in the coordinates of the loadings before the refit.
+            # Express them in those of the refitted loadings, so that W z is unchanged.
+            expected_zs, second_moment_zs = _rotate_posteriors_to_basis(
+                expected_zs, second_moment_zs, _refitb_coordinate_change(s_em_rb, Vt_rb, R_refit, refit_s)
+            )
 
         # Recompute LL with the FINAL W (after mask + gridding) for fair comparison
         if recompute_ll:

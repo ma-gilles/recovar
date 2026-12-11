@@ -879,3 +879,31 @@ def test_em_batch_size_keeps_the_per_image_backprojection_index_in_32_bits(box, 
     assert batch == min(200, max_images_per_image_backproject(half_volume_size))
     # One more image than the limit would overflow.
     assert half_volume_size * (max_images_per_image_backproject(half_volume_size) + 1) >= 2**31
+
+
+def test_refitb_coordinate_change_keeps_the_volumes():
+    """After a latent-covariance refit the posteriors must describe the same volumes ``W z``."""
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(0)
+    n_voxels, q = 40, 4
+    U, _ = np.linalg.qr(rng.normal(size=(n_voxels, q)))
+    s_before = rng.uniform(0.5, 2.0, size=q)
+    Vt_before, _ = np.linalg.qr(rng.normal(size=(q, q)))
+    R_refit, _ = np.linalg.qr(rng.normal(size=(q, q)))
+    s_refit = rng.uniform(0.5, 5.0, size=q)
+    W_before = U * np.sqrt(s_before) @ Vt_before
+    W_refit = (U @ R_refit) * np.sqrt(s_refit)
+
+    change = ppca_impl._refitb_coordinate_change(s_before, Vt_before, R_refit, s_refit)
+    z = rng.normal(size=(7, q))
+    second = np.einsum("ni,nj->nij", z, z) + np.eye(q)
+    z_refit, second_refit = ppca_impl._rotate_posteriors_to_basis(z, second, change)
+
+    np.testing.assert_allclose(z_refit @ W_refit.T, z @ W_before.T, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(
+        np.einsum("vi,nij,wj->nvw", W_refit, second_refit, W_refit),
+        np.einsum("vi,nij,wj->nvw", W_before, second, W_before),
+        rtol=1e-3,
+        atol=1e-4,
+    )

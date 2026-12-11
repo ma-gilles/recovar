@@ -828,3 +828,91 @@ def test_standard_pipeline_uses_project_downsample_cache(monkeypatch, tmp_path):
     assert captured["locked"] is True
     assert args.particles.endswith("particles.128.star")
     assert args.downsample is None
+
+
+class _NoiseRecordingDataset(SimpleNamespace):
+    def set_noise(self, noise_variance):
+        self.noise = type(self.noise)(np.asarray(noise_variance), *self.noise_extra_args)
+
+
+def test_inflate_zero_frequency_noise_radial_and_per_tilt():
+    from recovar.reconstruction import noise as noise_mod
+
+    radial = _NoiseRecordingDataset(noise=noise_mod.RadialNoiseModel(np.array([2.0, 3.0, 4.0])), noise_extra_args=())
+    pipeline_cmd._inflate_zero_frequency_noise(radial, factor=10.0)
+    np.testing.assert_allclose(radial.noise.noise_variance_radial, [20.0, 3.0, 4.0])
+
+    per_tilt = _NoiseRecordingDataset(
+        noise=noise_mod.VariableRadialNoiseModel(np.array([[2.0, 3.0], [5.0, 7.0]]), np.array([0, 1])),
+        noise_extra_args=(np.array([0, 1]),),
+    )
+    pipeline_cmd._inflate_zero_frequency_noise(per_tilt, factor=10.0)
+    np.testing.assert_allclose(per_tilt.noise.noise_variance_radials, [[20.0, 3.0], [50.0, 7.0]])
+
+
+def test_run_ppca_refinement_ignores_zero_frequency_in_the_fit_not_in_the_prior(monkeypatch):
+    """``--ignore-zero-frequency``: the prior sees the measured noise, the EM fit the inflated one."""
+    from recovar.reconstruction import noise as noise_mod
+
+    dataset = _NoiseRecordingDataset(
+        volume_shape=(2, 2, 2),
+        volume_size=8,
+        grid_size=2,
+        voxel_size=1.0,
+        noise=noise_mod.RadialNoiseModel(np.array([2.0, 3.0])),
+        noise_extra_args=(),
+    )
+    seen = {}
+
+    def _fake_prior(dataset_, mean_estimate, npc, volume_shape, batch_size):
+        seen["prior"] = float(np.asarray(dataset_.noise.noise_variance_radial)[0])
+        return {"W_prior": np.ones((8, npc), dtype=np.float32)}
+
+    def _fake_em(dataset_, mean_estimate, W_init, W_prior, **kwargs):
+        seen["em"] = np.asarray(dataset_.noise.noise_variance_radial).copy()
+        q = W_init.shape[1]
+        return (
+            np.ones((8, q), dtype=np.complex128),
+            np.arange(1, q + 1, dtype=np.float64),
+            np.ones((8, q), dtype=np.complex128),
+            np.zeros((1, q), dtype=np.float32),
+            np.tile(np.eye(q, dtype=np.float32), (1, 1, 1)),
+            [{"Iteration": 0}],
+            {"mean_c": np.ones(1, dtype=np.float32)},
+        )
+
+    def _fake_compute_embeddings(*args_, **kwargs_):
+        return tuple({2: np.zeros((1, 2), dtype=np.float32)} for _ in range(2)) + tuple(
+            {2: np.tile(np.eye(2, dtype=np.float32), (1, 1, 1))} for _ in range(2)
+        ) + tuple({2: np.ones(1, dtype=np.float32)} for _ in range(2))
+
+    monkeypatch.setattr(pipeline_cmd.ppca_prior_estimation, "estimate_hybrid_shell_prior_from_data", _fake_prior)
+    monkeypatch.setattr(pipeline_cmd.ppca_module, "EM", _fake_em)
+    monkeypatch.setattr(pipeline_cmd, "_compute_embeddings", _fake_compute_embeddings)
+
+    pipeline_cmd._run_ppca_refinement(
+        dataset,
+        SimpleNamespace(combined=np.zeros(8, dtype=np.complex64)),
+        np.ones((2, 2, 2), dtype=np.float32),
+        SimpleNamespace(zs_dim_to_test=[2], ignore_zero_frequency=True),
+        SimpleNamespace(
+            ppca_zdim=2,
+            ppca_contrast_mode="auto",
+            correct_contrast=False,
+            ppca_em_iters=1,
+            use_complement_mask=False,
+            ppca_use_gridding_correction=True,
+            ppca_projected_covariance=False,
+            ppca_downsample_resolution="off",
+            tilt_series=False,
+        ),
+        batch_size=4,
+        gpu_memory=40,
+        covariance_options={"disc_type": "linear_interp", "disc_type_u": "linear_interp", "mask_images_in_proj": True},
+        focus_masks=[np.ones((2, 2, 2), dtype=np.float32)],
+        zdim_for_rest=20,
+        solvent_mask=np.ones((2, 2, 2), dtype=np.float32),
+    )
+
+    assert seen["prior"] == 2.0
+    np.testing.assert_allclose(seen["em"], [2.0e16, 3.0])
