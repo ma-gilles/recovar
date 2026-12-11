@@ -881,6 +881,31 @@ def test_em_batch_size_keeps_the_per_image_backprojection_index_in_32_bits(box, 
     assert half_volume_size * (max_images_per_image_backproject(half_volume_size) + 1) >= 2**31
 
 
+@pytest.mark.parametrize("refinement", [{"refitb_every": 1}, {"projcov_every": 1}])
+def test_em_refuses_joint_refinements_in_a_multi_mask_fit(refinement):
+    """RefitB and projected covariance rotate all components together; a multi-mask fit cannot use them."""
+    from recovar.ppca import ppca as ppca_impl
+
+    fake_dataset = SimpleNamespace(
+        volume_shape=(2, 2, 2),
+        volume_size=8,
+        grid_size=2,
+        image_shape=(2, 2),
+        materialize_halfset_datasets=lambda: [None, None],
+    )
+    with pytest.raises(ValueError, match="do not support a multi-mask fit"):
+        ppca_impl.EM(
+            fake_dataset,
+            np.zeros(8, dtype=np.complex64),
+            np.ones((8, 2), dtype=np.float32),
+            np.ones((8, 2), dtype=np.float32),
+            EM_iter=1,
+            masks=np.ones((2, 2, 2, 2), dtype=np.float32),
+            pc_mask_assignment=np.array([0, 1], dtype=np.int32),
+            **refinement,
+        )
+
+
 def test_refitb_coordinate_change_keeps_the_volumes():
     """After a latent-covariance refit the posteriors must describe the same volumes ``W z``."""
     from recovar.ppca import ppca as ppca_impl

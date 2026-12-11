@@ -1417,6 +1417,10 @@ def EM(
     if masks is not None and pc_mask_assignment is None:
         n_masks = len(masks)
         pc_mask_assignment = np.array([k % n_masks for k in range(basis_size)], dtype=np.int32)
+    if pc_mask_assignment is not None and (projcov_every > 0 or refitb_every > 0):
+        # Both refinements re-orthonormalize all components jointly and replace W by a rotated
+        # basis, so a column no longer belongs to the mask it was assigned to.
+        raise ValueError("PPCA projected-covariance and RefitB refinements do not support a multi-mask fit")
     # Larger batches amortize per-batch overhead (kernel launches, backprojection).
     # 200 is optimal for 256³/20 PCs on 80 GB GPU (~37 GB peak, 4.6 ms/img).
     # Smaller grids use less memory so the same batch size is safe.
