@@ -102,43 +102,6 @@ with $V$ the number of Fourier voxels where the data dominate the prior. The
 correction is of order (free voxels) / (images), the same ratio that sets the
 shrinkage of the mode.
 
-## Amplitude of the prior
-
-The covariance term removes the shrinkage only if the prior is calibrated, that
-is if the posterior second moment of the loadings matches the prior variance on
-average. The objective is invariant under $W \to \alpha W$, $z \to z/\alpha$ in
-its likelihood term, and its derivative along that direction gives, at a fixed
-point of the E- and M-steps,
-
-$$
-\sum_i \mathrm{tr}\,E[z_i z_i^T \mid y_i] - Nq
-  \;=\; \sum_{\xi,k} \Lambda_k(\xi)\,|E[W_k(\xi)]|^2 \;-\; \gamma ,
-\qquad
-\gamma = \sum_i \mathrm{tr}\big(D_i\, E[c_i^2 z_i z_i^T \mid y_i]\big),
-$$
-
-with $D_i$ the latent precision that the covariance term adds for image $i$.
-$\gamma$ is the number of loading parameters that the data determine (for the
-exact covariance, $\gamma = \sum_{\xi,k} 1 - \Lambda_k(\xi)\,\mathrm{Cov}(W)_{kk}(\xi)$).
-A prior that is too tight leaves the left-hand side positive (latents inflated),
-a prior that is too loose leaves it negative. The prior variance from
-`estimate_hybrid_shell_prior_from_data` is therefore multiplied by one amplitude
-$a$, re-estimated after every M-step from the fourth iteration on with MacKay's
-fixed-point rule
-
-$$
-a \leftarrow a \cdot \frac{\sum_{\xi,k} \Lambda_k(\xi)\,|E[W_k(\xi)]|^2}{\gamma},
-$$
-
-whose fixed point is the stationary point of the variational objective in $a$
-and, by the identity above, has $\frac1N\sum_i \mathrm{tr}\,E[z_i z_i^T] = q$.
-$\gamma$ is accumulated in the E-step from the term that was actually added
-(`E_M_step_batch_half`, `moments_out["determined_parameters"]`), so the rule is
-consistent with the approximations of the covariance; the penalty is
-`_prior_penalty`. Only the amplitude is learned: the shell profile and the equal
-split between components are kept. One amplitude per component was tried on a
-toy model and pruned components.
-
 ## Contrast prior
 
 With the latent scale consistent, the contrast needs no separate normalisation.
@@ -157,21 +120,34 @@ volume's scale.
 ## What to check
 
 `iteration_data[k]["trace_Cz"]` is the trace of $\frac1N\sum_i E[z_i z_i^T\mid y_i]$.
-It should approach $q$, and the logged ratio of the prior-amplitude rule should
-approach one (`iteration_data[k]["prior_amplitude"]` is the amplitude).
-`iteration_data[k]["mean_c_bar"]` should stay near one and `contrast_prior_std`
-near the spread of the true contrasts.
+It should approach $q$; values far above $q$ mean the loadings are under-scaled,
+values below $q$ mean the covariance term is too large (the approximations above
+over-count the free parameters). `iteration_data[k]["mean_c_bar"]` should stay
+near one and `contrast_prior_std` near the spread of the true contrasts.
 
 ## Limits
 
 - The returned loadings are still the mean of $q(W)$: their total power stays
   below the truth in poorly determined shells (ordinary Wiener shrinkage).
-- The M-step penalises the loadings $V$ while the data see $KV$ ($K$ the gridding
-  kernel, close to one near the box centre). The covariance term ignores $K$, so
-  it over-counts the free parameters away from the centre, most without a mask;
-  the amplitude rule then settles on a tighter prior.
 - The pipeline's separate embedding step does not use the covariance term. Use
   `--ppca-embed-use-em-contrasts` to keep the contrasts of the EM.
 - A component of the heterogeneity along the mean volume is not separable from
   contrast by any estimator of this model; the split between the two is set by
   the priors.
+- The amplitude of the prior on $W$ is not re-estimated. With the variational
+  E-step the latent trace reaches $q$ only if that amplitude is calibrated: at a
+  fixed point
+  $\sum_i \operatorname{tr}E[z_i z_i^T] - Nq = \sum_{\xi,k}\Lambda_k|E[W_k]|^2 - \gamma$
+  with $\gamma = \sum_i \operatorname{tr}(D_i\,E[c_i^2 z_i z_i^T])$ the number of
+  parameters the data determine and $D_i$ the added precision. Re-estimating one
+  amplitude with MacKay's fixed-point rule (amplitude $\times$ penalty$/\gamma$
+  each iteration) was implemented in `79deea987` and removed again: it improved
+  the contrast slightly when the signal is strong (contrast error 0.086 against
+  0.100 on IgG-1D, 0.215 against 0.280 on Ribosembly, 100k images, noise level
+  1), but at low signal-to-noise the amplitude runs away to zero and the
+  components vanish (noise level 10 and above, 5NRL at noise level 1, tilt
+  series of 5NRL). The factorised posterior counts every loading as determined
+  whenever the latent second moments are non-zero, also when they are only the
+  prior's, so the bound favours the empty model. The prior of the pipeline
+  (`estimate_hybrid_shell_prior_from_data`) stays in place, and `trace_Cz`
+  reports the remaining mismatch.
