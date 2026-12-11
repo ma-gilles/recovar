@@ -120,10 +120,12 @@ volume's scale.
 ## What to check
 
 `iteration_data[k]["trace_Cz"]` is the trace of $\frac1N\sum_i E[z_i z_i^T\mid y_i]$.
-It should approach $q$; values far above $q$ mean the loadings are under-scaled,
-values below $q$ mean the covariance term is too large (the approximations above
-over-count the free parameters). `iteration_data[k]["mean_c_bar"]` should stay
-near one and `contrast_prior_std` near the spread of the true contrasts.
+It equals $q$ only if the amplitude of the prior on $W$ is calibrated (see Limits):
+at a fixed point it exceeds $q$ by (penalty on the loadings $-$ number of
+parameters the data determine)$/N$. Values above $q$ mean the loadings are
+under-scaled for their prior, values below $q$ the opposite.
+`iteration_data[k]["mean_c_bar"]` should stay near one and `contrast_prior_std`
+near the spread of the true contrasts.
 
 ## Limits
 
@@ -135,12 +137,14 @@ near one and `contrast_prior_std` near the spread of the true contrasts.
   contrast by any estimator of this model; the split between the two is set by
   the priors.
 - The covariance term is approximate. Against the exact posterior of $W$ in a small dense
-  model (Fourier slices with trilinear interpolation, unit noise, $q=1$), the added precision
-  $\sum_p \mathrm{Cov}(W)(R_i p)$ from the lumped, shell-averaged covariance is too large by a
-  factor 1.3 to 3 when the components fill the box (largest where the prior dominates; the
-  limit is the squared norm of the interpolation kernel, $(2/3)^3$), and within a factor 0.6
-  to 1.4 of the exact value when they are restricted to a support of 8% to 26% of the box.
-  This is why `trace_Cz` ends below $q$ without a mask and above $q$ with one.
+  model (a $10^3$ grid, 3000 Fourier slices with trilinear interpolation, unit noise, $q=1$,
+  the prior of the production M-step), the added precision $\sum_p \mathrm{Cov}(W)(R_i p)$
+  from the lumped, shell-averaged covariance is 1.1 to 1.6 times the exact value when the
+  component is restricted to a support of 3% to 26% of the box (1.1 to 1.2 times when the
+  prior is at least as strong as the data). Without a mask it is 1.6 times the exact value
+  where the data dominate and 0.7 times where the prior dominates. These factors are of
+  order one and do not explain where `trace_Cz` ends; the fixed prior amplitude does (next
+  item).
 - The amplitude of the prior on $W$ is not re-estimated. With the variational
   E-step the latent trace reaches $q$ only if that amplitude is calibrated: at a
   fixed point
