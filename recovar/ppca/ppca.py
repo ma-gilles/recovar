@@ -1254,6 +1254,264 @@ def _refitb_em_steps(G_all, h_all, B_init, n_inner_iters=3, eps=1e-8, B_prior=No
     return B
 
 
+# ─────────────────────────────────────────────────────────────────────────
+# Latent covariance from images held out of the loading fit
+# (docs/math/ppca_heldout_latent_covariance.md)
+# ─────────────────────────────────────────────────────────────────────────
+
+
+def _dataset_of_images(dataset, local_image_indices):
+    """``dataset`` restricted to some of its images, built the way its half-set datasets are.
+
+    Image ``j`` of the result is image ``local_image_indices[j]`` of ``dataset``.
+    """
+    if dataset.prefers_independent_halfset_datasets():
+        return dataset.reload_from_original_images(dataset.original_image_indices_from_local(local_image_indices))
+    return dataset.subset(local_image_indices)
+
+
+def _latent_posteriors(
+    dataset,
+    mean_for_slicing,
+    W_half,
+    batch_size,
+    *,
+    disc_type_mean,
+    disc_type,
+    contrast_mode,
+    contrast_grid,
+    contrast_weights,
+    contrast_mean,
+    contrast_variance,
+    loading_cov_shell,
+):
+    """E-step alone: ``E[z | y]``, ``E[z z^T | y]`` and ``E[c | y]`` of every image of ``dataset``."""
+    expected_zs, second_moment_zs, mean_cs = [], [], []
+    for batch_half, ctf_params, rotation_matrices, translations, image_indices in _iter_processed_batches_half(
+        dataset, batch_size
+    ):
+        _, _, ez_batch, smz_batch, _, _, mean_c, _, _, _ = E_M_step_batch_half(
+            batch_half,
+            None,
+            None,
+            mean_for_slicing,
+            W_half,
+            ctf_params,
+            rotation_matrices,
+            translations,
+            dataset.image_shape,
+            dataset.volume_shape,
+            dataset.grid_size,
+            dataset.voxel_size,
+            dataset.noise.get_half(image_indices),
+            dataset.ctf_evaluator,
+            compute_ll=False,
+            disc_type_mean=disc_type_mean,
+            disc_type=disc_type,
+            compute_stats=False,
+            contrast_mode=contrast_mode,
+            contrast_grid=contrast_grid,
+            contrast_weights=contrast_weights,
+            contrast_mean=contrast_mean,
+            contrast_variance=contrast_variance,
+            loading_cov_shell=loading_cov_shell,
+        )
+        expected_zs.append(np.array(ez_batch))
+        second_moment_zs.append(np.array(smz_batch))
+        mean_cs.append(np.array(mean_c))
+    return np.concatenate(expected_zs, axis=0), np.concatenate(second_moment_zs, axis=0), np.concatenate(mean_cs)
+
+
+def _latent_statistics(dataset, mean_for_slicing, U_half, batch_size, *, disc_type_mean, disc_type):
+    """Per-image sufficient statistics of the latent posterior in the basis ``U_half``.
+
+    With ``A_i = CTF_i P_i / sigma`` and whitened image ``y_i``: ``H = (A U)^T (A U)``,
+    ``g = (A U)^T y``, ``h = (A U)^T A mu``, ``t = y^T A mu``, ``nu = |A mu|^2``,
+    ``y_norm_sq = |y|^2``. Same image processing as the E-step of :func:`EM`.
+    """
+    names = ("H", "g", "h", "t", "nu", "y_norm_sq")
+    collected = {name: [] for name in names}
+    prior_precision = jnp.ones(U_half.shape[1], dtype=U_half.real.dtype)
+    for batch_half, ctf_params, rotation_matrices, translations, image_indices in _iter_processed_batches_half(
+        dataset, batch_size
+    ):
+        out = _e_step_half_inner(
+            batch_half,
+            mean_for_slicing,
+            U_half,
+            ctf_params,
+            rotation_matrices,
+            translations,
+            dataset.voxel_size,
+            dataset.noise.get_half(image_indices),
+            dataset.image_shape,
+            dataset.volume_shape,
+            dataset.ctf_evaluator,
+            False,
+            disc_type_mean,
+            disc_type,
+            prior_precision,
+        )
+        for name, value in zip(names, out[7:13]):
+            collected[name].append(np.asarray(value, dtype=np.float64))
+    return {name: np.concatenate(values, axis=0) for name, values in collected.items()}
+
+
+def _fit_latent_covariance(
+    stats,
+    B_init,
+    *,
+    contrast_mode="none",
+    contrast_grid=None,
+    contrast_weights=None,
+    contrast_mean=1.0,
+    contrast_variance=np.inf,
+    block_assignment=None,
+    max_iters=1000,
+    rtol=1e-6,
+):
+    """Maximum-likelihood latent covariance ``B`` for fixed loadings, by EM on ``B`` alone.
+
+    Model per image: ``y = c A (mu + U z) + noise``, ``z ~ N(0, B)``, with ``U`` fixed and the
+    contrast ``c`` either one or marginalised as in the E-step of :func:`EM`. Each iteration
+    sets ``B = mean_i E[z z^T | y_i]`` under the current ``B``; this increases the marginal
+    likelihood of the images in ``stats`` (:func:`_latent_statistics`).
+
+    ``block_assignment``: group of each component. Components of different groups are kept
+    uncorrelated (``B`` block diagonal), which is the constrained maximum-likelihood update.
+
+    Returns ``(B, n_iterations)``.
+    """
+    H = np.asarray(stats["H"], dtype=np.float64)
+    g = np.asarray(stats["g"], dtype=np.float64)
+    h = np.asarray(stats["h"], dtype=np.float64)
+    q = H.shape[-1]
+    same_block = None
+    if block_assignment is not None:
+        assignment = np.asarray(block_assignment)
+        same_block = assignment[:, None] == assignment[None, :]
+    B = np.array(B_init, dtype=np.float64)
+    B = 0.5 * (B + B.T) + 1e-12 * np.trace(B) / q * np.eye(q)
+
+    if contrast_mode != "none":
+        from recovar.ppca import contrast_posterior
+
+        scalars = {name: jnp.asarray(stats[name], dtype=jnp.float32) for name in ("t", "nu", "y_norm_sq")}
+
+    n_iterations = 0
+    for n_iterations in range(1, max_iters + 1):
+        if contrast_mode == "none":
+            covariance = np.linalg.inv(np.linalg.inv(B)[None] + H)
+            mean = np.einsum("nij,nj->ni", covariance, g - h)
+            B_new = np.mean(covariance + mean[:, :, None] * mean[:, None, :], axis=0)
+        else:
+            # Coordinates z = L z' in which the prior of z' is the identity.
+            L = np.linalg.cholesky(B)
+            result = contrast_posterior.solve_latent_posterior(
+                H=jnp.asarray(np.einsum("ji,njk,kl->nil", L, H, L), dtype=jnp.float32),
+                g=jnp.asarray(g @ L, dtype=jnp.float32),
+                h=jnp.asarray(h @ L, dtype=jnp.float32),
+                lambdas=jnp.ones(q, dtype=jnp.float32),
+                contrast_mode=contrast_mode,
+                contrast_nodes=None if contrast_grid is None else jnp.asarray(contrast_grid),
+                contrast_weights=None if contrast_weights is None else jnp.asarray(contrast_weights),
+                contrast_mean=contrast_mean,
+                contrast_variance=contrast_variance,
+                **scalars,
+            )
+            second_moment = np.mean(np.asarray(result.second_moment_z, dtype=np.float64), axis=0)
+            B_new = L @ second_moment @ L.T
+        if same_block is not None:
+            B_new = np.where(same_block, B_new, 0.0)
+        B_new = 0.5 * (B_new + B_new.T)
+        change = np.linalg.norm(B_new - B) / np.linalg.norm(B)
+        B = B_new
+        if change < rtol:
+            break
+    return B, n_iterations
+
+
+def _diagonalize_latent_covariance(B, block_assignment=None):
+    """Rotation ``R`` and eigenvalues ``s`` with ``B = R diag(s) R^T``, largest eigenvalue first.
+
+    With ``block_assignment`` every group of components is diagonalised on its own and keeps its
+    columns, so that a component stays with its group (``B`` must be block diagonal).
+    """
+    B = np.asarray(B, dtype=np.float64)
+    q = B.shape[0]
+    assignment = np.zeros(q, dtype=np.int64) if block_assignment is None else np.asarray(block_assignment)
+    R = np.zeros((q, q), dtype=np.float64)
+    s = np.zeros(q, dtype=np.float64)
+    for group in np.unique(assignment):
+        columns = np.where(assignment == group)[0]
+        eigenvalues, eigenvectors = np.linalg.eigh(B[np.ix_(columns, columns)])
+        order = np.argsort(eigenvalues)[::-1]
+        R[np.ix_(columns, columns)] = eigenvectors[:, order]
+        s[columns] = eigenvalues[order]
+    return R, np.maximum(s, 0.0)
+
+
+def _refit_latent_covariance_on_heldout(
+    heldout_dataset,
+    mean_for_slicing,
+    W_half,
+    volume_shape,
+    batch_size,
+    *,
+    disc_type_mean,
+    disc_type,
+    pc_mask_assignment=None,
+    contrast_mode="none",
+    contrast_grid=None,
+    contrast_weights=None,
+    contrast_mean=1.0,
+    contrast_variance=np.inf,
+    max_iters=1000,
+):
+    """Replace the scale of the loadings by the latent covariance of images the fit did not see.
+
+    ``W = U diag(sqrt(s)) Vt`` with ``U`` orthonormal. The M-step returns the mode of ``W`` under
+    its prior, which shrinks ``s``, and the fitting images over-state the variance along the
+    components they selected. With ``U`` fixed, the maximum-likelihood covariance ``B`` of the
+    coordinates of held-out images in ``U`` has neither bias. The loadings become
+    ``(U R) diag(sqrt(s_refit))`` with ``B = R diag(s_refit) R^T``.
+
+    Returns ``(W_half, coordinate_change, info)``; ``coordinate_change`` maps latent coordinates
+    of the input loadings to those of the returned ones (``W z`` unchanged).
+    """
+    if pc_mask_assignment is None:
+        U_real, s_fit, Vt = _orthonormalize_W_to_basis(W_half, volume_shape)
+    else:
+        U_real, s_fit, Vt = _orthonormalize_W_to_basis_multimask(W_half, volume_shape, pc_mask_assignment)
+    q = U_real.shape[0]
+    U_half = ftu.get_dft3_real(jnp.asarray(U_real)).reshape(q, -1).T
+    stats = _latent_statistics(
+        heldout_dataset, mean_for_slicing, U_half, batch_size, disc_type_mean=disc_type_mean, disc_type=disc_type
+    )
+    B, n_iterations = _fit_latent_covariance(
+        stats,
+        np.diag(np.asarray(s_fit, dtype=np.float64)),
+        contrast_mode=contrast_mode,
+        contrast_grid=contrast_grid,
+        contrast_weights=contrast_weights,
+        contrast_mean=contrast_mean,
+        contrast_variance=contrast_variance,
+        block_assignment=pc_mask_assignment,
+        max_iters=max_iters,
+    )
+    R, s_refit = _diagonalize_latent_covariance(B, pc_mask_assignment)
+    rotated = np.einsum("kxyz,kj->jxyz", np.asarray(U_real), R.astype(np.float32))
+    rotated = rotated * np.sqrt(s_refit).astype(np.float32)[:, None, None, None]
+    W_refit = ftu.get_dft3_real(jnp.asarray(rotated)).reshape(q, -1).T
+    info = {
+        "n_images": int(stats["H"].shape[0]),
+        "n_iterations": int(n_iterations),
+        "s_fit": np.asarray(s_fit, dtype=np.float64),
+        "s_refit": s_refit,
+    }
+    return W_refit, _refitb_coordinate_change(s_fit, Vt, R, s_refit), info
+
+
 def _update_noise_from_residuals(halfset_datasets, residual_power_sum, n_images_total, image_shape, ema_alpha, iter_i):
     """Update radial noise model from accumulated whitened residual power.
 
@@ -1352,6 +1610,7 @@ def EM(
     update_noise=False,
     noise_update_ema=0.5,
     loading_uncertainty=False,
+    heldout_images=None,
 ):
     """Run EM for L2-regularized PPCA.
 
@@ -1377,6 +1636,12 @@ def EM(
             otherwise shrinks the scale of every component, the latents inflate to compensate
             and the contrast drifts above one. See docs/math/ppca_loading_uncertainty.md.
 
+        heldout_images: Image indices of ``experiment_dataset`` left out of the loading fit. After
+            the last iteration the scale of the loadings is replaced by the maximum-likelihood
+            latent covariance of these images (:func:`_refit_latent_covariance_on_heldout`).
+            Their posteriors are an E-step under the fitted model. Per-image outputs are then
+            ordered as ``posterior_info["image_order"]``.
+
         projcov_every: int, default 0. Run projected covariance after every
             Nth EM iteration. ``0`` = never (plain PPCA). ``1`` = every iter
             (interleaved). ``EM_iter`` = once at the end (single-shot refinement).
@@ -1390,7 +1655,8 @@ def EM(
         W: Final loading matrix in half-Fourier.
         expected_zs, second_moment_zs: Posterior moments ``E[z | y]`` and ``E[z z^T | y]`` from the last
             E-step, in the coordinates of the returned basis (``W z = U diag(sqrt(S)) z'``),
-            ordered half-set after half-set.
+            ordered half-set after half-set (with ``heldout_images``: the fitting images half-set
+            after half-set, then the held-out images; see ``posterior_info["image_order"]``).
         iteration_data (optional), posterior_info (optional).
     """
     # Initialize
@@ -1399,7 +1665,24 @@ def EM(
     # W = jr.normal(matrix_key, (experiment_dataset.volume_size, basis_size), dtype = experiment_dataset.dtype_real)
     # W = linalg.batch_dft3(W, experiment_dataset.volume_shape, basis_size)
     # eigenvalue = np.ones(basis_size)
-    halfset_datasets = _materialize_halfsets(experiment_dataset)
+    heldout_dataset = None
+    image_order = None
+    if heldout_images is not None:
+        if projcov_every > 0 or refitb_every > 0:
+            raise ValueError("held-out images cannot be combined with the projected-covariance or RefitB refinements")
+        if update_noise:
+            raise ValueError("held-out images cannot be combined with the noise update")
+        if getattr(experiment_dataset, "tilt_series_flag", False):
+            raise ValueError("held-out images are not supported for tilt series")
+        heldout_images = np.unique(np.asarray(heldout_images, dtype=np.int64))
+        fit_images = [np.setdiff1d(experiment_dataset.halfset_local_image_indices(k), heldout_images) for k in range(2)]
+        if heldout_images.size == 0 or min(indices.size for indices in fit_images) == 0:
+            raise ValueError("held-out images must leave images in both half-sets and must not be empty")
+        halfset_datasets = [_dataset_of_images(experiment_dataset, indices) for indices in fit_images]
+        heldout_dataset = _dataset_of_images(experiment_dataset, heldout_images)
+        image_order = np.concatenate([*fit_images, heldout_images])
+    else:
+        halfset_datasets = _materialize_halfsets(experiment_dataset)
     if volume_mask is None:
         volume_mask = np.ones(experiment_dataset.volume_shape)
     if dilated_volume_mask is None:
@@ -1749,6 +2032,55 @@ def EM(
     print("=" * 130)
     print("EM ALGORITHM COMPLETED")
     print("=" * 130)
+
+    if heldout_dataset is not None:
+        mean_for_slicing = _prepare_mean_estimate_for_slicing(
+            mean_estimate, mean_estimate_raw, volume_shape, disc_type_mean
+        )
+        contrast_kwargs = dict(
+            contrast_mode=_contrast_mode,
+            contrast_grid=jnp.array(contrast_grid) if contrast_grid is not None else None,
+            contrast_weights=jnp.array(contrast_weights) if contrast_weights is not None else None,
+            contrast_mean=contrast_mean,
+            contrast_variance=contrast_variance,
+        )
+        # Posteriors of the held-out images under the fitted model, in the coordinates of W.
+        heldout_zs, heldout_second_moments, heldout_mean_c = _latent_posteriors(
+            heldout_dataset,
+            mean_for_slicing,
+            W,
+            batch_size,
+            disc_type_mean=disc_type_mean,
+            disc_type=disc_type,
+            loading_cov_shell=loading_cov_shell,
+            **contrast_kwargs,
+        )
+        expected_zs = np.concatenate([np.asarray(expected_zs), heldout_zs], axis=0)
+        second_moment_zs = np.concatenate([np.asarray(second_moment_zs), heldout_second_moments], axis=0)
+        W, coordinate_change, heldout_info = _refit_latent_covariance_on_heldout(
+            heldout_dataset,
+            mean_for_slicing,
+            W,
+            volume_shape,
+            batch_size,
+            disc_type_mean=disc_type_mean,
+            disc_type=disc_type,
+            pc_mask_assignment=pc_mask_assignment,
+            **contrast_kwargs,
+        )
+        expected_zs, second_moment_zs = _rotate_posteriors_to_basis(expected_zs, second_moment_zs, coordinate_change)
+        logger.info(
+            "held-out latent covariance: %d images, %d iterations, eigenvalue sum %.3e (fit) -> %.3e (held out)",
+            heldout_info["n_images"],
+            heldout_info["n_iterations"],
+            float(np.sum(heldout_info["s_fit"])),
+            float(np.sum(heldout_info["s_refit"])),
+        )
+        posterior_info = {
+            "mean_c": np.concatenate([posterior_info["mean_c"], np.asarray(heldout_mean_c, dtype=np.float32)]),
+            "image_order": image_order,
+            "heldout_refit": heldout_info,
+        }
 
     # W stays in its natural half-Fourier (half_vol, q) shape. For U/S we
     # cannot just SVD W in half-Fourier — that produces a basis that's

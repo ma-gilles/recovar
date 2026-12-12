@@ -486,6 +486,19 @@ def add_args(parser: argparse.ArgumentParser):
         ),
     )
     adv.add_argument(
+        "--ppca-heldout-refit",
+        dest="ppca_heldout_refit",
+        type=int,
+        default=0,
+        help=(
+            "Number of images left out of the PPCA loading fit (0 = none). The eigenvalues are "
+            "then the maximum-likelihood latent covariance of these images in the fitted "
+            "components, which is not shrunk by the prior on the loadings and not inflated by "
+            "reusing the images that selected the components. The held-out images are embedded "
+            "like the others. Not supported for tilt series."
+        ),
+    )
+    adv.add_argument(
         "--ppca-loading-uncertainty",
         dest="ppca_loading_uncertainty",
         action="store_true",
@@ -1124,13 +1137,17 @@ def _build_ppca_embedding_outputs(expected_zs, second_moment_zs, mean_c, basis_s
     )
 
 
-def _em_posteriors_in_dataset_order(dataset, *arrays):
+def _em_posteriors_in_dataset_order(dataset, *arrays, image_order=None):
     """Reorder per-image EM posteriors from EM order to dataset image order.
 
     ``ppca.EM`` processes one half-set after the other, so row ``j`` of its per-image outputs
-    belongs to image ``concatenate(dataset.halfset_indices)[j]``.
+    belongs to image ``concatenate(dataset.halfset_indices)[j]``. With held-out images the EM
+    reports its own order (``image_order``).
     """
-    order = np.concatenate([np.asarray(indices) for indices in dataset.halfset_indices])
+    if image_order is None:
+        order = np.concatenate([np.asarray(indices) for indices in dataset.halfset_indices])
+    else:
+        order = np.asarray(image_order)
     if not np.array_equal(np.sort(order), np.arange(order.size)):
         raise ValueError("half-set indices must cover every image of the dataset exactly once")
     out = []
@@ -1142,6 +1159,20 @@ def _em_posteriors_in_dataset_order(dataset, *arrays):
         reordered[order] = array
         out.append(reordered)
     return out
+
+
+def _select_ppca_heldout_images(dataset, n_heldout, seed=0):
+    """Images left out of the PPCA loading fit: ``n_heldout`` drawn at random, split evenly over the half-sets."""
+    rng = np.random.default_rng(seed)
+    halves = [np.asarray(indices) for indices in dataset.halfset_indices]
+    counts = [n_heldout // 2, n_heldout - n_heldout // 2]
+    if any(2 * count > half.size for count, half in zip(counts, halves)):
+        raise ValueError(
+            f"--ppca-heldout-refit {n_heldout} would hold out more than half of a half-set "
+            f"({halves[0].size} and {halves[1].size} images)"
+        )
+    chosen = [rng.choice(half, size=count, replace=False) for count, half in zip(counts, halves)]
+    return np.sort(np.concatenate(chosen))
 
 
 def _as_pipeline_basis_dtype(arr):
@@ -1207,6 +1238,12 @@ def _run_ppca_refinement(
         or bool(getattr(args, "ppca_projected_covariance", False))
     ):
         raise ValueError("PPCA projected-covariance and RefitB refinements do not support --tilt-series")
+    n_heldout = int(getattr(args, "ppca_heldout_refit", 0))
+    if n_heldout < 0:
+        raise ValueError(f"--ppca-heldout-refit must not be negative, got {n_heldout}")
+    if tilt_series and n_heldout > 0:
+        # The latent covariance is fitted image by image; a tilt-series particle spans several images.
+        raise ValueError("--ppca-heldout-refit does not support --tilt-series")
     if tilt_series and bool(getattr(args, "ppca_embed_use_em_contrasts", False)):
         # The EM posteriors are stored per image; the pipeline embedding is per particle.
         raise ValueError("--ppca-embed-use-em-contrasts does not support --tilt-series")
@@ -1332,6 +1369,7 @@ def _run_ppca_refinement(
             pc_mask_assignment=ppca_pc_mask_assignment,
             update_noise=ppca_update_noise,
             loading_uncertainty=bool(getattr(args, "ppca_loading_uncertainty", False)),
+            heldout_images=_select_ppca_heldout_images(fit_dataset, n_heldout) if n_heldout > 0 else None,
         )
 
     if target_size < source_size:
@@ -1369,7 +1407,13 @@ def _run_ppca_refinement(
             contrasts,
             contrasts_noreg,
         ) = _build_ppca_embedding_outputs(
-            *_em_posteriors_in_dataset_order(dataset, expected_zs, second_moment_zs, posterior_info["mean_c"]),
+            *_em_posteriors_in_dataset_order(
+                dataset,
+                expected_zs,
+                second_moment_zs,
+                posterior_info["mean_c"],
+                image_order=posterior_info.get("image_order"),
+            ),
             basis_size,
             latent_size,
             eigenvalues=S_ppca,
@@ -1450,6 +1494,7 @@ def _run_ppca_refinement(
             "fitting_voxel_size_angstrom": fitting_voxel_size,
         },
         "embedding_source": embedding_source,
+        "heldout_refit": None if posterior_info is None else posterior_info.get("heldout_refit"),
         "latent_coords": latent_coords,
         "latent_coords_noreg": latent_coords_noreg,
         "latent_precision": latent_precision,
@@ -1971,6 +2016,7 @@ def standard_recovar_pipeline(args):
                 "ppca_refitb_inner_iters": int(getattr(args, "ppca_refitb_inner_iters", 3)),
                 "ppca_refitb_kappa": float(getattr(args, "ppca_refitb_kappa", 0.0)),
                 "ppca_effective_zdim": int(getattr(args, "ppca_effective_zdim", 0)),
+                "ppca_heldout_refit": ppca_result["heldout_refit"],
                 "embedding_source": ppca_result["embedding_source"],
             }
         else:

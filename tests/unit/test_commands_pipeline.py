@@ -882,9 +882,11 @@ def test_run_ppca_refinement_ignores_zero_frequency_in_the_fit_not_in_the_prior(
         )
 
     def _fake_compute_embeddings(*args_, **kwargs_):
-        return tuple({2: np.zeros((1, 2), dtype=np.float32)} for _ in range(2)) + tuple(
-            {2: np.tile(np.eye(2, dtype=np.float32), (1, 1, 1))} for _ in range(2)
-        ) + tuple({2: np.ones(1, dtype=np.float32)} for _ in range(2))
+        return (
+            tuple({2: np.zeros((1, 2), dtype=np.float32)} for _ in range(2))
+            + tuple({2: np.tile(np.eye(2, dtype=np.float32), (1, 1, 1))} for _ in range(2))
+            + tuple({2: np.ones(1, dtype=np.float32)} for _ in range(2))
+        )
 
     monkeypatch.setattr(pipeline_cmd.ppca_prior_estimation, "estimate_hybrid_shell_prior_from_data", _fake_prior)
     monkeypatch.setattr(pipeline_cmd.ppca_module, "EM", _fake_em)
@@ -916,3 +918,110 @@ def test_run_ppca_refinement_ignores_zero_frequency_in_the_fit_not_in_the_prior(
 
     assert seen["prior"] == 2.0
     np.testing.assert_allclose(seen["em"], [2.0e16, 3.0])
+
+
+def test_em_posteriors_follow_the_image_order_reported_by_the_em():
+    """With held-out images the EM lists the fitting images first, then the held-out ones."""
+    dataset = SimpleNamespace(halfset_indices=[np.array([0, 2, 4]), np.array([1, 3])])
+    image_order = np.array([0, 4, 1, 2, 3])
+    values = 10.0 + image_order
+
+    (values_out,) = pipeline_cmd._em_posteriors_in_dataset_order(dataset, values, image_order=image_order)
+
+    np.testing.assert_array_equal(values_out, 10.0 + np.arange(5))
+
+
+def test_select_ppca_heldout_images_draws_from_both_half_sets():
+    dataset = SimpleNamespace(halfset_indices=[np.arange(0, 40, 2), np.arange(1, 40, 2)])
+
+    chosen = pipeline_cmd._select_ppca_heldout_images(dataset, 7)
+
+    assert chosen.size == 7 and np.unique(chosen).size == 7
+    assert np.sum(chosen % 2 == 0) == 3 and np.sum(chosen % 2 == 1) == 4
+    np.testing.assert_array_equal(chosen, pipeline_cmd._select_ppca_heldout_images(dataset, 7))
+    with pytest.raises(ValueError, match="more than half of a half-set"):
+        pipeline_cmd._select_ppca_heldout_images(dataset, 22)
+
+
+def test_run_ppca_refinement_passes_the_heldout_images_and_uses_their_order(monkeypatch):
+    """``--ppca-heldout-refit``: the EM gets the held-out images; its posteriors come back in its own order."""
+    n_images, q = 8, 2
+    dataset = SimpleNamespace(
+        volume_shape=(2, 2, 2),
+        volume_size=8,
+        grid_size=2,
+        voxel_size=1.0,
+        halfset_indices=[np.arange(0, n_images, 2), np.arange(1, n_images, 2)],
+    )
+    seen = {}
+
+    def _fake_em(dataset_, mean_estimate, W_init, W_prior, **kwargs):
+        heldout = np.asarray(kwargs["heldout_images"])
+        seen["heldout"] = heldout
+        order = np.concatenate([np.setdiff1d(np.arange(n_images), heldout), heldout])
+        seen["order"] = order
+        return (
+            np.ones((8, q), dtype=np.complex128),
+            np.ones(q, dtype=np.float64),
+            np.ones((8, q), dtype=np.complex128),
+            np.stack([order, -order], axis=1).astype(np.float32),
+            np.tile(np.eye(q, dtype=np.float32), (n_images, 1, 1))
+            + np.einsum("ni,nj->nij", np.stack([order, -order], axis=1), np.stack([order, -order], axis=1)),
+            [{"Iteration": 0}],
+            {"mean_c": 1.0 + 0.01 * order.astype(np.float32), "image_order": order, "heldout_refit": {"n_images": 2}},
+        )
+
+    monkeypatch.setattr(
+        pipeline_cmd.ppca_prior_estimation,
+        "estimate_hybrid_shell_prior_from_data",
+        lambda *a, **k: {"W_prior": np.ones((8, q), dtype=np.float32)},
+    )
+    monkeypatch.setattr(pipeline_cmd.ppca_module, "EM", _fake_em)
+
+    result = pipeline_cmd._run_ppca_refinement(
+        dataset,
+        SimpleNamespace(combined=np.zeros(8, dtype=np.complex64)),
+        np.ones((2, 2, 2), dtype=np.float32),
+        SimpleNamespace(zs_dim_to_test=[q]),
+        SimpleNamespace(
+            ppca_zdim=q,
+            ppca_contrast_mode="auto",
+            correct_contrast=True,
+            ppca_em_iters=1,
+            use_complement_mask=False,
+            ppca_use_gridding_correction=True,
+            ppca_projected_covariance=False,
+            ppca_downsample_resolution="off",
+            ppca_embed_use_em_contrasts=True,
+            ppca_heldout_refit=2,
+            tilt_series=False,
+        ),
+        batch_size=4,
+        gpu_memory=40,
+        covariance_options={"disc_type": "linear_interp", "disc_type_u": "linear_interp", "mask_images_in_proj": True},
+        focus_masks=[np.ones((2, 2, 2), dtype=np.float32)],
+        zdim_for_rest=20,
+        solvent_mask=np.ones((2, 2, 2), dtype=np.float32),
+    )
+
+    assert seen["heldout"].size == 2 and np.sum(seen["heldout"] % 2) == 1
+    np.testing.assert_allclose(result["latent_coords"][q][:, 0], np.arange(n_images))
+    np.testing.assert_allclose(result["contrasts"][q], 1.0 + 0.01 * np.arange(n_images), rtol=1e-6)
+    assert result["heldout_refit"] == {"n_images": 2}
+
+
+def test_run_ppca_refinement_refuses_heldout_images_for_tilt_series():
+    with pytest.raises(ValueError, match="--ppca-heldout-refit does not support --tilt-series"):
+        pipeline_cmd._run_ppca_refinement(
+            SimpleNamespace(tilt_series_flag=True),
+            None,
+            None,
+            SimpleNamespace(zs_dim_to_test=[2]),
+            SimpleNamespace(ppca_heldout_refit=10, tilt_series=True),
+            batch_size=4,
+            gpu_memory=40,
+            covariance_options={},
+            focus_masks=[np.ones((2, 2, 2), dtype=np.float32)],
+            zdim_for_rest=20,
+            solvent_mask=None,
+        )
