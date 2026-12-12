@@ -1150,6 +1150,19 @@ def _as_pipeline_basis_dtype(arr):
     return arr.astype(np.complex64 if np.iscomplexobj(arr) else np.float32)
 
 
+def _inflate_zero_frequency_noise(dataset, factor=1e16):
+    """Multiply the zero-frequency noise variance of ``dataset`` by ``factor``."""
+    model = dataset.noise
+    if isinstance(model, noise.VariableRadialNoiseModel):
+        radials = np.array(model.noise_variance_radials)
+        radials[:, 0] *= factor
+        dataset.set_noise(radials)
+    else:
+        radial = np.array(model.noise_variance_radial)
+        radial[0] *= factor
+        dataset.set_noise(radial)
+
+
 def _run_ppca_refinement(
     dataset,
     means,
@@ -1287,6 +1300,11 @@ def _run_ppca_refinement(
         prior_info = ppca_prior_estimation.estimate_hybrid_shell_prior_from_data(
             fit_dataset, fit_mean, basis_size, fit_dataset.volume_shape, batch_size
         )
+        if options.ignore_zero_frequency:
+            # The prior describes the volume and is estimated with the measured noise; only the fit
+            # ignores the zero frequency, as the embedding does.
+            logger.warning("ignore_zero_frequency is ON: inflating DC noise by 1e16 for the PPCA fit.")
+            _inflate_zero_frequency_noise(fit_dataset)
         U_ppca, S_ppca, W_ppca, expected_zs, second_moment_zs, iteration_data, posterior_info = ppca_module.EM(
             fit_dataset,
             fit_mean,
