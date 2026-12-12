@@ -1328,9 +1328,13 @@ def _latent_statistics(dataset, mean_for_slicing, U_half, batch_size, *, disc_ty
     With ``A_i = CTF_i P_i / sigma`` and whitened image ``y_i``: ``H = (A U)^T (A U)``,
     ``g = (A U)^T y``, ``h = (A U)^T A mu``, ``t = y^T A mu``, ``nu = |A mu|^2``,
     ``y_norm_sq = |y|^2``. Same image processing as the E-step of :func:`EM`.
+
+    For tilt series the rows are particles: the statistics are summed over the tilt images of a
+    particle, which share one latent variable.
     """
     names = ("H", "g", "h", "t", "nu", "y_norm_sq")
     collected = {name: [] for name in names}
+    image_order = []
     prior_precision = jnp.ones(U_half.shape[1], dtype=U_half.real.dtype)
     for batch_half, ctf_params, rotation_matrices, translations, image_indices in _iter_processed_batches_half(
         dataset, batch_size
@@ -1354,7 +1358,22 @@ def _latent_statistics(dataset, mean_for_slicing, U_half, batch_size, *, disc_ty
         )
         for name, value in zip(names, out[7:13]):
             collected[name].append(np.asarray(value, dtype=np.float64))
-    return {name: np.concatenate(values, axis=0) for name, values in collected.items()}
+        image_order.append(np.asarray(image_indices))
+    stats = {name: np.concatenate(values, axis=0) for name, values in collected.items()}
+    if not getattr(dataset, "tilt_series_flag", False):
+        return stats
+    # One latent (and one contrast) per particle: the statistics of its tilt images add up.
+    image_order = np.concatenate(image_order)
+    particles = dataset.tilt_particles
+    particle_of_image = np.empty(dataset.n_images, dtype=np.int64)
+    for particle, images in enumerate(particles):
+        particle_of_image[images] = particle
+    rows = particle_of_image[image_order]
+    summed = {}
+    for name, values in stats.items():
+        summed[name] = np.zeros((len(particles), *values.shape[1:]), dtype=np.float64)
+        np.add.at(summed[name], rows, values)
+    return summed
 
 
 def _fit_latent_covariance(
@@ -1636,9 +1655,11 @@ def EM(
             otherwise shrinks the scale of every component, the latents inflate to compensate
             and the contrast drifts above one. See docs/math/ppca_loading_uncertainty.md.
 
-        heldout_images: Image indices of ``experiment_dataset`` left out of the loading fit. After
-            the last iteration the scale of the loadings is replaced by the maximum-likelihood
-            latent covariance of these images (:func:`_refit_latent_covariance_on_heldout`).
+        heldout_images: Image indices of ``experiment_dataset`` left out of the loading fit (for
+            tilt series: all the tilt images of the held-out particles). After the last iteration
+            the scale of the loadings is replaced by the maximum-likelihood latent covariance of
+            these images, one latent per image or per tilt-series particle
+            (:func:`_refit_latent_covariance_on_heldout`).
             Their posteriors are an E-step under the fitted model. Per-image outputs are then
             ordered as ``posterior_info["image_order"]``.
 
@@ -1672,8 +1693,6 @@ def EM(
             raise ValueError("held-out images cannot be combined with the projected-covariance or RefitB refinements")
         if update_noise:
             raise ValueError("held-out images cannot be combined with the noise update")
-        if getattr(experiment_dataset, "tilt_series_flag", False):
-            raise ValueError("held-out images are not supported for tilt series")
         heldout_images = np.unique(np.asarray(heldout_images, dtype=np.int64))
         fit_images = [np.setdiff1d(experiment_dataset.halfset_local_image_indices(k), heldout_images) for k in range(2)]
         if heldout_images.size == 0 or min(indices.size for indices in fit_images) == 0:

@@ -1062,7 +1062,7 @@ def test_fit_latent_covariance_marginalises_the_contrast():
     np.testing.assert_allclose(B_marginal, B_true, rtol=0.1, atol=0.1)
 
 
-def _heldout_em_fixture(monkeypatch, n_images=10, tilt_series=False):
+def _heldout_em_fixture(monkeypatch, n_images=10):
     """A stub dataset and a stub EM step that record what the loading fit was given."""
     from recovar.ppca import ppca as ppca_impl
 
@@ -1081,7 +1081,7 @@ def _heldout_em_fixture(monkeypatch, n_images=10, tilt_series=False):
         volume_size=64,
         grid_size=4,
         image_shape=(4, 4),
-        tilt_series_flag=tilt_series,
+        tilt_series_flag=False,
         halfset_local_image_indices=lambda k: halfset_indices[k],
         prefers_independent_halfset_datasets=lambda: False,
         subset=subset,
@@ -1228,14 +1228,45 @@ def test_em_refuses_unsupported_combinations_with_heldout_images(monkeypatch, ov
         )
 
 
-def test_em_refuses_heldout_images_for_tilt_series(monkeypatch):
-    ppca_impl, dataset, W_initial, _W_step, _B, _seen = _heldout_em_fixture(monkeypatch, tilt_series=True)
-    with pytest.raises(ValueError, match="tilt series"):
-        ppca_impl.EM(
-            dataset,
-            np.zeros(64, dtype=np.complex64),
-            W_initial,
-            np.ones((64, 2), dtype=np.float32),
-            EM_iter=1,
-            heldout_images=np.array([2, 3]),
-        )
+def test_latent_statistics_add_up_over_the_tilt_images_of_a_particle(monkeypatch):
+    from recovar.ppca import ppca as ppca_impl
+
+    q = 2
+    image_batches = [np.array([0, 1, 2]), np.array([3, 4])]
+    dataset = SimpleNamespace(
+        tilt_series_flag=True,
+        n_images=5,
+        tilt_particles=[np.array([0, 3]), np.array([1, 2, 4])],
+        voxel_size=1.0,
+        image_shape=(4, 4),
+        volume_shape=(4, 4, 4),
+        ctf_evaluator=None,
+        noise=SimpleNamespace(get_half=lambda indices: None),
+    )
+
+    def fake_batches(_dataset, _batch_size):
+        for indices in image_batches:
+            yield indices, None, None, None, indices
+
+    def fake_inner(batch, *_args):
+        values = np.asarray(batch, dtype=np.float64)
+        H = values[:, None, None] * np.ones((1, q, q))
+        vector = values[:, None] * np.ones((1, q))
+        return (None,) * 7 + (H, vector, 2 * vector, values, 3 * values, 4 * values, None)
+
+    monkeypatch.setattr(ppca_impl, "_iter_processed_batches_half", fake_batches)
+    monkeypatch.setattr(ppca_impl, "_e_step_half_inner", fake_inner)
+
+    stats = ppca_impl._latent_statistics(
+        dataset, None, np.zeros((8, q), dtype=np.complex64), 4, disc_type_mean="cubic", disc_type="linear_interp"
+    )
+
+    np.testing.assert_allclose(stats["t"], [0 + 3, 1 + 2 + 4])
+    np.testing.assert_allclose(stats["H"][:, 0, 1], [3, 7])
+    np.testing.assert_allclose(stats["h"][:, 1], [6, 14])
+    np.testing.assert_allclose(stats["y_norm_sq"], [12, 28])
+    dataset.tilt_series_flag = False
+    stats = ppca_impl._latent_statistics(
+        dataset, None, np.zeros((8, q), dtype=np.complex64), 4, disc_type_mean="cubic", disc_type="linear_interp"
+    )
+    np.testing.assert_allclose(stats["t"], [0, 1, 2, 3, 4])

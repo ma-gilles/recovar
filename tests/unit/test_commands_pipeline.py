@@ -1010,18 +1010,25 @@ def test_run_ppca_refinement_passes_the_heldout_images_and_uses_their_order(monk
     assert result["heldout_refit"] == {"n_images": 2}
 
 
-def test_run_ppca_refinement_refuses_heldout_images_for_tilt_series():
-    with pytest.raises(ValueError, match="--ppca-heldout-refit does not support --tilt-series"):
-        pipeline_cmd._run_ppca_refinement(
-            SimpleNamespace(tilt_series_flag=True),
-            None,
-            None,
-            SimpleNamespace(zs_dim_to_test=[2]),
-            SimpleNamespace(ppca_heldout_refit=10, tilt_series=True),
-            batch_size=4,
-            gpu_memory=40,
-            covariance_options={},
-            focus_masks=[np.ones((2, 2, 2), dtype=np.float32)],
-            zdim_for_rest=20,
-            solvent_mask=None,
-        )
+def test_select_ppca_heldout_images_takes_whole_tilt_series_particles():
+    particles = [
+        np.array([0, 1, 2]),
+        np.array([3, 4]),
+        np.array([5, 6, 7]),
+        np.array([8]),
+        np.array([9, 10]),
+        np.array([11]),
+    ]
+    dataset = SimpleNamespace(
+        tilt_series_flag=True,
+        tilt_particles=particles,
+        halfset_local_group_indices=lambda k: np.array([[0, 2, 4], [1, 3, 5]][k]),
+    )
+
+    chosen = pipeline_cmd._select_ppca_heldout_images(dataset, 2)
+
+    held_particles = [i for i, images in enumerate(particles) if np.isin(images, chosen).all()]
+    assert sorted(particle % 2 for particle in held_particles) == [0, 1]  # one particle from each half-set
+    assert chosen.size == sum(particles[i].size for i in held_particles)
+    with pytest.raises(ValueError, match="particles"):
+        pipeline_cmd._select_ppca_heldout_images(dataset, 4)

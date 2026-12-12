@@ -88,9 +88,15 @@ They are drawn at random, half from each half-set
 an E-step under the fitted model, so they are embedded like the other images; they are
 only absent from the M-step of the loadings.
 
+## Tilt series
+
+The EM fits the loadings with one latent per tilt image, while the pipeline embeds one
+latent per particle. The held-out set is made of whole particles, and the statistics
+$H, g, h, t, \nu, |y|^2$ of a particle are the sums over its tilt images
+(`_latent_statistics`), so $\hat B$ is the covariance of the per-particle latent that
+the embedding estimates, with one contrast per particle when a contrast model is on.
+
 ## Limits
 
-- Tilt series are refused: the statistics are per image and a particle spans several
-  images.
 - The noise update (`update_noise`) and the in-sample refinements (`refitb_every`,
   `projcov_every`) are refused together with held-out images.

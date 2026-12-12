@@ -491,11 +491,11 @@ def add_args(parser: argparse.ArgumentParser):
         type=int,
         default=0,
         help=(
-            "Number of images left out of the PPCA loading fit (0 = none). The eigenvalues are "
-            "then the maximum-likelihood latent covariance of these images in the fitted "
-            "components, which is not shrunk by the prior on the loadings and not inflated by "
-            "reusing the images that selected the components. The held-out images are embedded "
-            "like the others. Not supported for tilt series."
+            "Number of images (particles for tilt series) left out of the PPCA loading fit "
+            "(0 = none). The eigenvalues are then the maximum-likelihood latent covariance of "
+            "these images in the fitted components, which is not shrunk by the prior on the "
+            "loadings and not inflated by reusing the images that selected the components. The "
+            "held-out images are embedded like the others."
         ),
     )
     adv.add_argument(
@@ -1162,17 +1162,28 @@ def _em_posteriors_in_dataset_order(dataset, *arrays, image_order=None):
 
 
 def _select_ppca_heldout_images(dataset, n_heldout, seed=0):
-    """Images left out of the PPCA loading fit: ``n_heldout`` drawn at random, split evenly over the half-sets."""
+    """Images left out of the PPCA loading fit: ``n_heldout`` drawn at random, split evenly over the half-sets.
+
+    For tilt series ``n_heldout`` counts particles, and all the tilt images of a drawn particle are
+    returned.
+    """
     rng = np.random.default_rng(seed)
-    halves = [np.asarray(indices) for indices in dataset.halfset_indices]
+    tilt_series = bool(getattr(dataset, "tilt_series_flag", False))
+    if tilt_series:
+        halves = [np.asarray(dataset.halfset_local_group_indices(k)) for k in range(2)]
+    else:
+        halves = [np.asarray(indices) for indices in dataset.halfset_indices]
     counts = [n_heldout // 2, n_heldout - n_heldout // 2]
     if any(2 * count > half.size for count, half in zip(counts, halves)):
         raise ValueError(
             f"--ppca-heldout-refit {n_heldout} would hold out more than half of a half-set "
-            f"({halves[0].size} and {halves[1].size} images)"
+            f"({halves[0].size} and {halves[1].size} {'particles' if tilt_series else 'images'})"
         )
-    chosen = [rng.choice(half, size=count, replace=False) for count, half in zip(counts, halves)]
-    return np.sort(np.concatenate(chosen))
+    chosen = np.concatenate([rng.choice(half, size=count, replace=False) for count, half in zip(counts, halves)])
+    if tilt_series:
+        particles = dataset.tilt_particles
+        chosen = np.concatenate([np.asarray(particles[int(particle)]) for particle in chosen])
+    return np.sort(chosen)
 
 
 def _as_pipeline_basis_dtype(arr):
@@ -1241,9 +1252,6 @@ def _run_ppca_refinement(
     n_heldout = int(getattr(args, "ppca_heldout_refit", 0))
     if n_heldout < 0:
         raise ValueError(f"--ppca-heldout-refit must not be negative, got {n_heldout}")
-    if tilt_series and n_heldout > 0:
-        # The latent covariance is fitted image by image; a tilt-series particle spans several images.
-        raise ValueError("--ppca-heldout-refit does not support --tilt-series")
     if tilt_series and bool(getattr(args, "ppca_embed_use_em_contrasts", False)):
         # The EM posteriors are stored per image; the pipeline embedding is per particle.
         raise ValueError("--ppca-embed-use-em-contrasts does not support --tilt-series")
