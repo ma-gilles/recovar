@@ -486,16 +486,27 @@ def add_args(parser: argparse.ArgumentParser):
         ),
     )
     adv.add_argument(
-        "--ppca-heldout-refit",
-        dest="ppca_heldout_refit",
+        "--ppca-crossfit",
+        dest="ppca_crossfit",
+        action="store_true",
+        help=(
+            "Cross-fit the PPCA latent model. The components are fitted on every image as usual; "
+            "they are then re-estimated without each half-set, and the eigenvalues, the contrast "
+            "prior and the embedding of an image all use the components that did not see it. This "
+            "removes the shrinkage of the eigenvalues by the prior on the components and the "
+            "overfit of the embedding to the images that selected them. Tilt series: eigenvalues "
+            "only."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-crossfit-covariance-images",
+        dest="ppca_crossfit_covariance_images",
         type=int,
         default=0,
         help=(
-            "Number of images (particles for tilt series) left out of the PPCA loading fit "
-            "(0 = none). The eigenvalues are then the maximum-likelihood latent covariance of "
-            "these images in the fitted components, which is not shrunk by the prior on the "
-            "loadings and not inflated by reusing the images that selected the components. The "
-            "held-out images are embedded like the others."
+            "With --ppca-crossfit: number of images (particles for tilt series), drawn at random "
+            "and evenly from the two half-sets, whose statistics fit the eigenvalues and the "
+            "contrast prior. 0 = all images (default)."
         ),
     )
     adv.add_argument(
@@ -1102,7 +1113,9 @@ def _rescale_ppca_posteriors(expected_zs, second_moment_zs, eigenvalues):
     return np.asarray(mean_x.real, dtype=np.float32), np.asarray(cov_x.real, dtype=np.float32)
 
 
-def _build_ppca_embedding_outputs(expected_zs, second_moment_zs, mean_c, basis_size, latent_size=None, *, eigenvalues):
+def _build_ppca_embedding_outputs(
+    expected_zs, second_moment_zs, mean_c, basis_size, latent_size=None, *, eigenvalues, likelihood=None
+):
     """Build PipelineOutput-compatible embedding dictionaries from PPCA posteriors.
 
     ``basis_size`` is the number of fitted components; the dictionaries are keyed by ``latent_size``
@@ -1127,27 +1140,34 @@ def _build_ppca_embedding_outputs(expected_zs, second_moment_zs, mean_c, basis_s
     latent_coords = {latent_size: coords}
     latent_precision = {latent_size: precisions}
     contrast_dict = {latent_size: contrasts}
+    coords_noreg, precision_noreg = dict(latent_coords), dict(latent_precision)
+    if likelihood is not None:
+        # Estimate and precision with no latent prior, in the same coordinates x = sqrt(lambda) z.
+        scale = np.sqrt(np.maximum(np.asarray(eigenvalues, dtype=np.float64)[:basis_size], 1e-30))
+        mean_z, precision_z = (np.asarray(a, dtype=np.float64) for a in likelihood)
+        coords_noreg = {latent_size: (mean_z[:, :basis_size] * scale[None, :]).astype(np.float32)}
+        precision_noreg = {
+            latent_size: (
+                precision_z[:, :basis_size, :basis_size] / (scale[None, :, None] * scale[None, None, :])
+            ).astype(np.float32)
+        }
     return (
         latent_coords,
-        dict(latent_coords),
+        coords_noreg,
         latent_precision,
-        dict(latent_precision),
+        precision_noreg,
         contrast_dict,
         dict(contrast_dict),
     )
 
 
-def _em_posteriors_in_dataset_order(dataset, *arrays, image_order=None):
+def _em_posteriors_in_dataset_order(dataset, *arrays):
     """Reorder per-image EM posteriors from EM order to dataset image order.
 
     ``ppca.EM`` processes one half-set after the other, so row ``j`` of its per-image outputs
-    belongs to image ``concatenate(dataset.halfset_indices)[j]``. With held-out images the EM
-    reports its own order (``image_order``).
+    belongs to image ``concatenate(dataset.halfset_indices)[j]``.
     """
-    if image_order is None:
-        order = np.concatenate([np.asarray(indices) for indices in dataset.halfset_indices])
-    else:
-        order = np.asarray(image_order)
+    order = np.concatenate([np.asarray(indices) for indices in dataset.halfset_indices])
     if not np.array_equal(np.sort(order), np.arange(order.size)):
         raise ValueError("half-set indices must cover every image of the dataset exactly once")
     out = []
@@ -1161,25 +1181,27 @@ def _em_posteriors_in_dataset_order(dataset, *arrays, image_order=None):
     return out
 
 
-def _select_ppca_heldout_images(dataset, n_heldout, seed=0):
-    """Images left out of the PPCA loading fit: ``n_heldout`` drawn at random, split evenly over the half-sets.
+def _select_ppca_crossfit_images(dataset, n_images=0, seed=0):
+    """Images whose statistics fit the cross-fitted latent covariance (``ppca.EM``, ``crossfit_images``).
 
-    For tilt series ``n_heldout`` counts particles, and all the tilt images of a drawn particle are
-    returned.
+    ``n_images`` are drawn at random, split evenly over the half-sets (a half-set with fewer images
+    gives all of them); 0 selects every image. For tilt series ``n_images`` counts particles, and
+    all the tilt images of a drawn particle are returned.
     """
+    if n_images < 0:
+        raise ValueError(f"--ppca-crossfit-covariance-images must not be negative, got {n_images}")
+    if n_images == 0:
+        return np.arange(dataset.n_images)
     rng = np.random.default_rng(seed)
     tilt_series = bool(getattr(dataset, "tilt_series_flag", False))
     if tilt_series:
         halves = [np.asarray(dataset.halfset_local_group_indices(k)) for k in range(2)]
     else:
         halves = [np.asarray(indices) for indices in dataset.halfset_indices]
-    counts = [n_heldout // 2, n_heldout - n_heldout // 2]
-    if any(2 * count > half.size for count, half in zip(counts, halves)):
-        raise ValueError(
-            f"--ppca-heldout-refit {n_heldout} would hold out more than half of a half-set "
-            f"({halves[0].size} and {halves[1].size} {'particles' if tilt_series else 'images'})"
-        )
-    chosen = np.concatenate([rng.choice(half, size=count, replace=False) for count, half in zip(counts, halves)])
+    counts = [n_images // 2, n_images - n_images // 2]
+    chosen = np.concatenate(
+        [rng.choice(half, size=min(count, half.size), replace=False) for count, half in zip(counts, halves)]
+    )
     if tilt_series:
         particles = dataset.tilt_particles
         chosen = np.concatenate([np.asarray(particles[int(particle)]) for particle in chosen])
@@ -1249,9 +1271,10 @@ def _run_ppca_refinement(
         or bool(getattr(args, "ppca_projected_covariance", False))
     ):
         raise ValueError("PPCA projected-covariance and RefitB refinements do not support --tilt-series")
-    n_heldout = int(getattr(args, "ppca_heldout_refit", 0))
-    if n_heldout < 0:
-        raise ValueError(f"--ppca-heldout-refit must not be negative, got {n_heldout}")
+    crossfit = bool(getattr(args, "ppca_crossfit", False))
+    n_crossfit_covariance_images = int(getattr(args, "ppca_crossfit_covariance_images", 0))
+    if n_crossfit_covariance_images != 0 and not crossfit:
+        raise ValueError("--ppca-crossfit-covariance-images needs --ppca-crossfit")
     if tilt_series and bool(getattr(args, "ppca_embed_use_em_contrasts", False)):
         # The EM posteriors are stored per image; the pipeline embedding is per particle.
         raise ValueError("--ppca-embed-use-em-contrasts does not support --tilt-series")
@@ -1377,7 +1400,9 @@ def _run_ppca_refinement(
             pc_mask_assignment=ppca_pc_mask_assignment,
             update_noise=ppca_update_noise,
             loading_uncertainty=bool(getattr(args, "ppca_loading_uncertainty", False)),
-            heldout_images=_select_ppca_heldout_images(fit_dataset, n_heldout) if n_heldout > 0 else None,
+            crossfit_images=(
+                _select_ppca_crossfit_images(fit_dataset, n_crossfit_covariance_images) if crossfit else None
+            ),
         )
 
     if target_size < source_size:
@@ -1394,19 +1419,22 @@ def _run_ppca_refinement(
     U_full = _as_pipeline_basis_dtype(U_full)
     u_rescaled = U_full
 
-    use_em_contrasts = (
-        bool(getattr(args, "ppca_embed_use_em_contrasts", False))
-        and contrast_mode == "marginalize"
-        and posterior_info is not None
-        and posterior_info.get("mean_c") is not None
+    # The embedding is the EM's own posteriors when they are cross-fitted (each image under the
+    # components that did not see it) or when asked for with a marginalised contrast. The EM keeps
+    # one latent per tilt image, so tilt series always take the per-particle embedding below.
+    has_em_posteriors = posterior_info is not None and posterior_info.get("mean_c") is not None
+    crossfitted = has_em_posteriors and posterior_info.get("crossfit") is not None
+    use_em_posteriors = has_em_posteriors and (
+        (crossfitted and not tilt_series)
+        or (bool(getattr(args, "ppca_embed_use_em_contrasts", False)) and contrast_mode == "marginalize")
     )
+    if crossfitted and tilt_series:
+        logger.info("PPCA: tilt series take the cross-fitted eigenvalues; the embedding uses the joint components")
 
-    if use_em_contrasts:
-        # Use EM's marginalized posterior contrasts directly, bypassing the
-        # profile-MAP grid search. The EM posteriors (z, c) are consistent
-        # with each other; re-profiling would discard the logdet correction
-        # and over-estimate contrast.
-        logger.info("PPCA: using EM marginalized contrasts for embedding (--ppca-embed-use-em-contrasts)")
+    if use_em_posteriors:
+        # The EM posteriors (z, c) are consistent with each other; re-profiling the contrast would
+        # discard the logdet correction and over-estimate it.
+        logger.info("PPCA: embedding from the EM posteriors%s", " (cross-fitted)" if crossfitted else "")
         (
             latent_coords,
             latent_coords_noreg,
@@ -1420,11 +1448,19 @@ def _run_ppca_refinement(
                 expected_zs,
                 second_moment_zs,
                 posterior_info["mean_c"],
-                image_order=posterior_info.get("image_order"),
             ),
             basis_size,
             latent_size,
             eigenvalues=S_ppca,
+            likelihood=(
+                None
+                if posterior_info.get("likelihood_mean") is None
+                else _em_posteriors_in_dataset_order(
+                    dataset,
+                    posterior_info["likelihood_mean"],
+                    posterior_info["likelihood_precision"],
+                )
+            ),
         )
         embedding_source = "em_posteriors"
     else:
@@ -1502,7 +1538,7 @@ def _run_ppca_refinement(
             "fitting_voxel_size_angstrom": fitting_voxel_size,
         },
         "embedding_source": embedding_source,
-        "heldout_refit": None if posterior_info is None else posterior_info.get("heldout_refit"),
+        "crossfit": None if posterior_info is None else posterior_info.get("crossfit"),
         "latent_coords": latent_coords,
         "latent_coords_noreg": latent_coords_noreg,
         "latent_precision": latent_precision,
@@ -2024,7 +2060,7 @@ def standard_recovar_pipeline(args):
                 "ppca_refitb_inner_iters": int(getattr(args, "ppca_refitb_inner_iters", 3)),
                 "ppca_refitb_kappa": float(getattr(args, "ppca_refitb_kappa", 0.0)),
                 "ppca_effective_zdim": int(getattr(args, "ppca_effective_zdim", 0)),
-                "ppca_heldout_refit": ppca_result["heldout_refit"],
+                "ppca_crossfit": ppca_result["crossfit"],
                 "embedding_source": ppca_result["embedding_source"],
             }
         else:

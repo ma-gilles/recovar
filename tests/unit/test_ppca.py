@@ -969,6 +969,16 @@ def _latent_marginal_log_likelihood(stats, B):
     return float(np.sum(0.5 * quad - 0.5 * logdet))
 
 
+def _plain_em_latent_covariance(stats, B, n_steps):
+    """``n_steps`` EM steps ``B = mean_i E[z z^T | y_i]`` for ``c = 1``, written out directly."""
+    b = stats["g"] - stats["h"]
+    for _ in range(n_steps):
+        covariance = np.linalg.inv(np.linalg.inv(B)[None] + stats["H"])
+        mean = np.einsum("nij,nj->ni", covariance, b)
+        B = np.mean(covariance + mean[:, :, None] * mean[:, None, :], axis=0)
+    return B
+
+
 def test_fit_latent_covariance_recovers_the_covariance_and_increases_the_likelihood():
     from recovar.ppca import ppca as ppca_impl
 
@@ -981,16 +991,42 @@ def test_fit_latent_covariance_recovers_the_covariance_and_increases_the_likelih
     B_start = 0.1 * np.eye(q)
     likelihoods = [_latent_marginal_log_likelihood(stats, B_start)]
     for n_steps in (1, 2, 5, 20):
-        B_partial, _ = ppca_impl._fit_latent_covariance(stats, B_start, max_iters=n_steps, rtol=0.0)
-        likelihoods.append(_latent_marginal_log_likelihood(stats, B_partial))
+        partial = ppca_impl._fit_latent_covariance(stats, B_start, max_iters=n_steps, rtol=0.0)
+        assert partial.n_iterations == n_steps
+        likelihoods.append(_latent_marginal_log_likelihood(stats, partial.B))
     assert np.all(np.diff(likelihoods) > 0)
 
-    B_fit, n_iterations = ppca_impl._fit_latent_covariance(stats, B_start)
-    assert n_iterations < 1000
-    np.testing.assert_allclose(B_fit, B_true, rtol=0.1, atol=0.1)
+    fit = ppca_impl._fit_latent_covariance(stats, B_start)
+    assert fit.n_iterations < 1000
+    assert np.isnan(fit.contrast_variance)
+    np.testing.assert_allclose(fit.B, B_true, rtol=0.1, atol=0.1)
     # The start does not matter.
-    B_other, _ = ppca_impl._fit_latent_covariance(stats, 30.0 * np.eye(q))
-    np.testing.assert_allclose(B_other, B_fit, rtol=1e-3, atol=1e-3)
+    other = ppca_impl._fit_latent_covariance(stats, 30.0 * np.eye(q))
+    np.testing.assert_allclose(other.B, fit.B, rtol=1e-3, atol=1e-3)
+
+
+def test_fit_latent_covariance_reaches_the_fixed_point_of_plain_em_in_fewer_steps():
+    """Images that say little about their latent make EM slow; the extrapolated fit ends at the same point."""
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(4)
+    B_true = np.array([[0.03, 0.01], [0.01, 0.02]])
+    stats = _simulated_latent_statistics(rng, 4000, B_true)
+    B_start = np.diag([0.2, 0.2])
+
+    n_plain = 12000
+    B_plain = _plain_em_latent_covariance(stats, B_start, n_plain)
+    B_plain_next = _plain_em_latent_covariance(stats, B_plain, 1)
+    scale = np.linalg.norm(B_plain)
+    assert np.linalg.norm(B_plain_next - B_plain) < 1e-12 * scale
+
+    fit = ppca_impl._fit_latent_covariance(stats, B_start, rtol=1e-12, max_iters=n_plain)
+    assert fit.n_iterations < n_plain / 50
+    assert np.linalg.norm(fit.B - B_plain) < 1e-8 * scale
+    # Plain EM is still far from the fixed point after that many steps.
+    B_same_budget = _plain_em_latent_covariance(stats, B_start, fit.n_iterations)
+    assert np.linalg.norm(B_same_budget - B_plain) > 0.1 * scale
+    assert fit.log_likelihood >= _latent_marginal_log_likelihood(stats, B_same_budget)
 
 
 def test_fit_latent_covariance_keeps_groups_of_components_uncorrelated():
@@ -1001,7 +1037,7 @@ def test_fit_latent_covariance_keeps_groups_of_components_uncorrelated():
     stats = _simulated_latent_statistics(rng, 5000, B_true)
     assignment = np.array([0, 0, 1])
 
-    B_fit, _ = ppca_impl._fit_latent_covariance(stats, np.eye(3), block_assignment=assignment)
+    B_fit = ppca_impl._fit_latent_covariance(stats, np.eye(3), block_assignment=assignment).B
     assert B_fit[0, 2] == 0.0 and B_fit[1, 2] == 0.0
     np.testing.assert_allclose(B_fit[:2, :2], B_true[:2, :2], rtol=0.15, atol=0.15)
 
@@ -1020,22 +1056,22 @@ def test_fit_latent_covariance_with_a_tight_contrast_prior_matches_no_contrast()
     stats = _simulated_latent_statistics(rng, 3000, B_true, mean_scale=1.0)
     nodes, weights = make_contrast_quadrature(rule="gauss_legendre", interval=(0.0, 2.0), n_nodes=64)
 
-    B_none, _ = ppca_impl._fit_latent_covariance(stats, np.eye(2), max_iters=30, rtol=0.0)
-    B_tight, _ = ppca_impl._fit_latent_covariance(
+    B_none = ppca_impl._fit_latent_covariance(stats, np.eye(2)).B
+    tight = ppca_impl._fit_latent_covariance(
         stats,
         np.eye(2),
-        max_iters=30,
-        rtol=0.0,
         contrast_mode="marginalize",
         contrast_grid=np.asarray(nodes),
         contrast_weights=np.asarray(weights),
         contrast_mean=1.0,
         contrast_variance=1e-4,
     )
-    np.testing.assert_allclose(B_tight, B_none, rtol=0.03, atol=0.03)
+    np.testing.assert_allclose(tight.B, B_none, rtol=0.03, atol=0.03)
+    # The contrast prior is kept unless asked for.
+    assert tight.contrast_variance == 1e-4
 
 
-def test_fit_latent_covariance_marginalises_the_contrast():
+def test_fit_latent_covariance_marginalises_the_contrast_and_learns_its_prior():
     """Ignoring a varying contrast puts its variance into the latent covariance; marginalising does not."""
     from recovar.ppca import ppca as ppca_impl
     from recovar.ppca.contrast_posterior import make_contrast_quadrature
@@ -1046,34 +1082,190 @@ def test_fit_latent_covariance_marginalises_the_contrast():
         rng, 6000, B_true, contrast_std=0.3, mean_scale=3.0, n_pixels=60, mean_in_span=[0.0, 5.0]
     )
     nodes, weights = make_contrast_quadrature(rule="gauss_legendre", interval=(0.0, 2.0), n_nodes=64)
+    contrast = dict(contrast_mode="marginalize", contrast_grid=np.asarray(nodes), contrast_weights=np.asarray(weights))
 
-    B_none, _ = ppca_impl._fit_latent_covariance(stats, np.eye(2))
-    B_marginal, _ = ppca_impl._fit_latent_covariance(
-        stats,
-        np.eye(2),
-        contrast_mode="marginalize",
-        contrast_grid=np.asarray(nodes),
-        contrast_weights=np.asarray(weights),
-        contrast_mean=1.0,
-        contrast_variance=0.09,
+    B_none = ppca_impl._fit_latent_covariance(stats, np.eye(2)).B
+    known_prior = ppca_impl._fit_latent_covariance(
+        stats, np.eye(2), contrast_mean=1.0, contrast_variance=0.09, **contrast
     )
     # The mean has a part along the second component: its contrast variation looks like latent variance.
     assert B_none[1, 1] > 2.5 * B_true[1, 1]
-    np.testing.assert_allclose(B_marginal, B_true, rtol=0.1, atol=0.1)
+    np.testing.assert_allclose(known_prior.B, B_true, rtol=0.1, atol=0.1)
+
+    # The variance of the contrast prior is estimated with the covariance, from no prior or a wrong one.
+    for start in (np.inf, 1e-3):
+        learned = ppca_impl._fit_latent_covariance(
+            stats, np.eye(2), contrast_variance=start, learn_contrast_prior=True, **contrast
+        )
+        np.testing.assert_allclose(np.sqrt(learned.contrast_variance), 0.3, rtol=0.1)
+        np.testing.assert_allclose(learned.B, B_true, rtol=0.1, atol=0.1)
+        assert learned.n_iterations < 1000
 
 
-def _heldout_em_fixture(monkeypatch, n_images=10):
-    """A stub dataset and a stub EM step that record what the loading fit was given."""
+def test_E_M_step_batch_half_reports_the_latent_statistics_for_fixed_loadings():
+    """``moments_out`` gets ``H``, ``g``, ``h`` without the loading-covariance term the posterior uses."""
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(58)
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=3, basis_size=2)
+    q = 2
+    n_shells = ppca_impl._n_loading_covariance_shells(d["image_shape"])
+    cov_shell = jnp.asarray(np.tile(0.1 * np.eye(q, dtype=np.float32), (n_shells, 1, 1)))
+
+    def e_step(loading_cov_shell):
+        moments = {}
+        out = ppca_impl.E_M_step_batch_half(
+            d["images_half"],
+            None,
+            None,
+            d["mean_full"],
+            d["W_half"],
+            d["CTF_params"],
+            d["rotation_matrices"],
+            d["translations"],
+            d["image_shape"],
+            d["volume_shape"],
+            d["grid_size"],
+            d["voxel_size"],
+            d["noise_variance_half"],
+            d["ctf_evaluator"],
+            compute_ll=False,
+            compute_stats=False,
+            loading_cov_shell=loading_cov_shell,
+            moments_out=moments,
+        )
+        return out, {name: np.asarray(moments[name], dtype=np.float64) for name in ("H", "g", "h")}
+
+    out, stats = e_step(None)
+    _, stats_with_loading_covariance = e_step(cov_shell)
+    for name in ("H", "g", "h"):
+        np.testing.assert_allclose(stats_with_loading_covariance[name], stats[name], rtol=1e-6)
+    # They are the statistics of the posterior: E[z | y] = (I + H)^-1 (g - h) for a unit prior and c = 1.
+    expected = np.linalg.solve(np.eye(q)[None] + stats["H"], (stats["g"] - stats["h"])[..., None])[..., 0]
+    np.testing.assert_allclose(np.asarray(out[2]).real, expected, rtol=1e-4, atol=1e-5 * np.abs(expected).max())
+
+
+def test_latent_posteriors_return_the_likelihood_of_the_latent_at_the_posterior_mean_contrast(monkeypatch):
+    from recovar.ppca import ppca as ppca_impl
+
+    q = 2
+    dataset = SimpleNamespace(
+        voxel_size=1.0,
+        image_shape=(4, 4),
+        volume_shape=(4, 4, 4),
+        grid_size=4,
+        ctf_evaluator=None,
+        noise=SimpleNamespace(get_half=lambda indices: None),
+    )
+    H = np.array([[[2.0, 0.5], [0.5, 1.0]], [[4.0, 0.0], [0.0, 3.0]], [[1.0, 0.2], [0.2, 5.0]]])
+    g = np.array([[1.0, 2.0], [0.5, -1.0], [3.0, 0.0]])
+    h = np.array([[0.1, 0.0], [0.0, 0.2], [-0.3, 0.4]])
+    mean_c = np.array([1.0, 0.5, 2.0])
+
+    def fake_batches(_dataset, _batch_size):
+        yield np.array([0, 1]), None, None, None, np.array([0, 1])
+        yield np.array([2]), None, None, None, np.array([2])
+
+    def fake_e_step(batch, *_args, moments_out, **_kwargs):
+        rows = np.asarray(batch)
+        moments_out.update(H=H[rows], g=g[rows], h=h[rows])
+        zeros = np.zeros((rows.size, q), dtype=np.float32)
+        return (
+            None,
+            None,
+            zeros,
+            np.zeros((rows.size, q, q), dtype=np.float32),
+            0.0,
+            None,
+            mean_c[rows],
+            None,
+            None,
+            None,
+        )
+
+    monkeypatch.setattr(ppca_impl, "_iter_processed_batches_half", fake_batches)
+    monkeypatch.setattr(ppca_impl, "E_M_step_batch_half", fake_e_step)
+
+    posteriors = ppca_impl._latent_posteriors(
+        dataset,
+        None,
+        np.zeros((8, q), dtype=np.complex64),
+        4,
+        disc_type_mean="cubic",
+        disc_type="linear_interp",
+        contrast_mode="marginalize",
+        contrast_grid=None,
+        contrast_weights=None,
+        contrast_mean=1.0,
+        contrast_variance=0.1,
+        loading_cov_shell=None,
+    )
+
+    np.testing.assert_allclose(posteriors.mean_c, mean_c)
+    # p(y | z, c) as a function of z: exp(-(c^2 z^T H z)/2 + z^T (c g - c^2 h)).
+    np.testing.assert_allclose(posteriors.likelihood_precision, mean_c[:, None, None] ** 2 * H)
+    for i in range(3):
+        gradient = (
+            mean_c[i] * g[i]
+            - mean_c[i] ** 2 * h[i]
+            - posteriors.likelihood_precision[i] @ posteriors.likelihood_mean[i]
+        )
+        np.testing.assert_allclose(gradient, 0.0, atol=1e-6)
+
+
+def test_orthonormal_basis_aligned_with_removes_scale_and_mixing_of_the_loadings():
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(5)
+    q, volume_shape = 3, (4, 4, 4)
+
+    def half_fourier(volumes):
+        return np.asarray(ppca_impl.ftu.get_dft3_real(jnp.asarray(volumes.astype(np.float32)))).reshape(q, -1).T
+
+    def real_space(loadings):
+        volumes = ppca_impl.ftu.get_idft3_real(jnp.asarray(np.asarray(loadings).T.reshape(q, 4, 4, 3)), volume_shape)
+        return np.asarray(volumes, dtype=np.float64).reshape(q, -1)
+
+    volumes = rng.normal(size=(q, *volume_shape))
+    U_real, _, _ = ppca_impl._orthonormalize_W_to_basis(half_fourier(volumes), volume_shape)
+    U = U_real.reshape(q, -1).astype(np.float64)
+
+    # Same span, other scale and mixing of the components: the basis found is U itself.
+    mixing = rng.normal(size=(q, q)) + 3.0 * np.eye(q)
+    W_mixed = half_fourier(np.einsum("kxyz,kj->jxyz", U_real, mixing))
+    to_basis, cosines = ppca_impl._orthonormal_basis_aligned_with(W_mixed, U_real, volume_shape)
+    np.testing.assert_allclose(real_space(W_mixed @ to_basis), U, atol=1e-5 * np.abs(U).max())
+    np.testing.assert_allclose(cosines, 1.0, atol=1e-5)
+
+    # Another span: orthonormal, in that span, and no other orthonormal basis of it is nearer to U.
+    W_other = half_fourier(volumes + 0.5 * rng.normal(size=volumes.shape))
+    to_basis, cosines = ppca_impl._orthonormal_basis_aligned_with(W_other, U_real, volume_shape)
+    basis = real_space(W_other @ to_basis)
+    np.testing.assert_allclose(64 * basis @ basis.T, np.eye(q), atol=1e-5)
+    assert np.all(cosines < 0.999) and np.all(cosines > 0.3)
+    distance = np.linalg.norm(basis - U)
+    for _ in range(20):
+        rotation = np.linalg.qr(np.eye(q) + 0.1 * rng.normal(size=(q, q)))[0]
+        assert np.linalg.norm(rotation @ basis - U) >= distance - 1e-9
+
+    # Mask groups: the components of a group stay in the span of that group's loadings.
+    assignment = np.array([0, 1, 1])
+    U_groups, _, _ = ppca_impl._orthonormalize_W_to_basis_multimask(half_fourier(volumes), volume_shape, assignment)
+    to_basis, _ = ppca_impl._orthonormal_basis_aligned_with(W_other, U_groups, volume_shape, assignment)
+    assert to_basis[0, 1] == 0.0 and to_basis[0, 2] == 0.0 and to_basis[1, 0] == 0.0 and to_basis[2, 0] == 0.0
+
+
+def _crossfit_em_fixture(monkeypatch, n_images=10):
+    """A stub dataset and stub EM pieces that record which images and loadings each step was given."""
     from recovar.ppca import ppca as ppca_impl
 
     q = 2
     volume_shape = (4, 4, 4)
     half_volume_size = 4 * 4 * 3
     halfset_indices = [np.arange(0, n_images, 2), np.arange(1, n_images, 2)]
-    seen = {"subsets": []}
+    seen = {"statistics": [], "posteriors": [], "steps": []}
 
-    def subset(indices):
-        seen["subsets"].append(np.asarray(indices))
+    def images(indices):
         return SimpleNamespace(indices=np.asarray(indices), volume_shape=volume_shape, image_shape=(4, 4))
 
     dataset = SimpleNamespace(
@@ -1083,51 +1275,67 @@ def _heldout_em_fixture(monkeypatch, n_images=10):
         image_shape=(4, 4),
         tilt_series_flag=False,
         halfset_local_image_indices=lambda k: halfset_indices[k],
+        materialize_halfset_datasets=lambda: [images(indices) for indices in halfset_indices],
         prefers_independent_halfset_datasets=lambda: False,
-        subset=subset,
+        subset=images,
     )
     rng = np.random.default_rng(0)
-    W_real = rng.normal(size=(q, *volume_shape)).astype(np.float32)
-    W_step = np.asarray(ppca_impl.ftu.get_dft3_real(jnp.asarray(W_real))).reshape(q, -1).T
+
+    def half_fourier(volumes):
+        return np.asarray(ppca_impl.ftu.get_dft3_real(jnp.asarray(volumes.astype(np.float32)))).reshape(q, -1).T
+
+    W_real = rng.normal(size=(q, *volume_shape))
+    W_step = half_fourier(W_real)
+    # Loadings without half-set k: another span and another scale than the joint ones.
+    W_without = [half_fourier((k + 2.0) * (W_real + 0.3 * rng.normal(size=W_real.shape))) for k in range(2)]
 
     def fake_em_step_half(halfset_datasets, *_args, **_kwargs):
-        seen["fit_images"] = [ds.indices for ds in halfset_datasets]
+        seen["steps"].append([ds.indices for ds in halfset_datasets])
+        fitted = W_step
+        if len(halfset_datasets) == 1:
+            # A fit on one half-set alone: the loadings without the other half-set.
+            left_out = 1 - [np.array_equal(halfset_datasets[0].indices, indices) for indices in halfset_indices].index(
+                True
+            )
+            fitted = W_without[left_out]
         n_fit = sum(ds.indices.size for ds in halfset_datasets)
-        zs = np.tile(np.array([[1.0, 2.0]], dtype=np.float32), (n_fit, 1))
         return (
-            W_step,
-            zs,
+            fitted,
+            np.tile(np.array([[1.0, 2.0]], dtype=np.float32), (n_fit, 1)),
             np.tile(3.0 * np.eye(q, dtype=np.float32), (n_fit, 1, 1)),
             np.zeros(q, dtype=np.float32),
             np.ones(q, dtype=np.float32),
             10.0,
             8.0,
             2.0,
-            np.full(n_fit, 1.25, dtype=np.float32),
+            np.ones(n_fit, dtype=np.float32),
             5.0,
             np.zeros(4, dtype=np.float32),
             n_fit,
         )
 
-    def fake_posteriors(dataset, *_args, **_kwargs):
+    def fake_posteriors(dataset, _mean, W_half, *_args, **kwargs):
+        seen["posteriors"].append({"images": dataset.indices, "loadings": np.asarray(W_half), "kwargs": kwargs})
         n = dataset.indices.size
-        return (
-            np.tile(np.array([[-1.0, 0.5]], dtype=np.float32), (n, 1)),
-            np.tile(2.0 * np.eye(q, dtype=np.float32), (n, 1, 1)),
-            np.full(n, 0.75, dtype=np.float32),
+        return ppca_impl.LatentPosteriors(
+            mean=np.tile(np.array([[-1.0, 0.5]], dtype=np.float32), (n, 1)),
+            second_moment=np.tile(2.0 * np.eye(q, dtype=np.float32), (n, 1, 1)),
+            mean_c=np.full(n, 0.75, dtype=np.float32),
+            likelihood_mean=np.tile(np.array([[4.0, -2.0]]), (n, 1)),
+            likelihood_precision=np.tile(np.diag([5.0, 7.0]), (n, 1, 1)),
         )
 
-    B_heldout = np.array([[9.0, 1.0], [1.0, 4.0]])
+    B_crossfit = np.array([[9.0, 1.0], [1.0, 4.0]])
 
     def fake_statistics(dataset, _mean, U_half, *_args, **_kwargs):
-        seen["statistics_images"] = dataset.indices
-        seen["U_half"] = np.asarray(U_half)
+        seen["statistics"].append({"images": dataset.indices, "loadings": np.asarray(U_half)})
         return {"H": np.zeros((dataset.indices.size, q, q))}
 
     def fake_fit(stats, B_init, **kwargs):
+        seen["n_statistics"] = stats["H"].shape[0]
         seen["B_init"] = np.asarray(B_init)
         seen["fit_kwargs"] = kwargs
-        return B_heldout, 7
+        return ppca_impl.LatentCovarianceFit(B=B_crossfit, n_iterations=7, contrast_variance=0.04, log_likelihood=-1.0)
 
     monkeypatch.setattr(ppca_impl, "EM_step_half", fake_em_step_half)
     monkeypatch.setattr(ppca_impl, "_latent_posteriors", fake_posteriors)
@@ -1136,59 +1344,118 @@ def _heldout_em_fixture(monkeypatch, n_images=10):
     monkeypatch.setattr(ppca_impl, "_em_batch_size", lambda *_a, **_k: 4)
     monkeypatch.setattr(ppca_impl, "_prepare_mean_estimate_for_slicing", lambda mean, *_a, **_k: mean)
     W_initial = np.ones((half_volume_size, q), dtype=np.complex64)
-    return ppca_impl, dataset, W_initial, W_step, B_heldout, seen
+    seen["W_without"] = W_without
+    return ppca_impl, dataset, W_initial, W_step, B_crossfit, seen
 
 
-def test_em_heldout_images_stay_out_of_the_loading_fit_and_set_the_eigenvalues(monkeypatch):
-    ppca_impl, dataset, W_initial, W_step, B_heldout, seen = _heldout_em_fixture(monkeypatch)
-    heldout = np.array([7, 2, 3])
+def test_em_crossfit_uses_for_each_image_the_loadings_fitted_without_its_half_set(monkeypatch):
+    ppca_impl, dataset, W_initial, W_step, B_crossfit, seen = _crossfit_em_fixture(monkeypatch)
 
     U, S, W, expected_zs, second_moment_zs, posterior_info = ppca_impl.EM(
         dataset,
         np.zeros(64, dtype=np.complex64),
         W_initial,
         np.ones((64, 2), dtype=np.float32),
-        EM_iter=1,
+        EM_iter=2,
         return_posterior_info=True,
-        heldout_images=heldout,
+        crossfit_images=np.array([7, 2, 3]),
     )
 
-    # The loading fit sees every image but the held-out ones, half-set by half-set.
-    np.testing.assert_array_equal(seen["fit_images"][0], [0, 4, 6, 8])
-    np.testing.assert_array_equal(seen["fit_images"][1], [1, 5, 9])
-    np.testing.assert_array_equal(seen["statistics_images"], [2, 3, 7])
-    np.testing.assert_array_equal(posterior_info["image_order"], [0, 4, 6, 8, 1, 5, 9, 2, 3, 7])
-    np.testing.assert_allclose(posterior_info["mean_c"], [1.25] * 7 + [0.75] * 3)
-    assert posterior_info["heldout_refit"]["n_iterations"] == 7
+    # The loadings are fitted on every image, then again on each half-set alone, with as many steps.
+    halves = [[0, 2, 4, 6, 8], [1, 3, 5, 7, 9]]
+    assert [len(step) for step in seen["steps"]] == [2, 2, 1, 1, 1, 1]
+    for step in seen["steps"][:2]:
+        np.testing.assert_array_equal(step[0], halves[0])
+        np.testing.assert_array_equal(step[1], halves[1])
+    for step, fitted_halfset in zip(seen["steps"][2:], [1, 1, 0, 0]):
+        np.testing.assert_array_equal(step[0], halves[fitted_halfset])
 
-    # The statistics are taken in the orthonormal basis of the fitted loadings, and the
-    # refit starts from their eigenvalues.
-    basis_real = np.asarray(
-        ppca_impl.ftu.get_idft3_real(jnp.asarray(seen["U_half"].T.reshape(2, 4, 4, 3)), (4, 4, 4))
-    ).reshape(2, -1)
-    gram = basis_real @ basis_real.T
-    np.testing.assert_allclose(gram, gram[0, 0] * np.eye(2), atol=1e-4 * gram[0, 0])
-    assert seen["B_init"].shape == (2, 2) and np.count_nonzero(seen["B_init"] - np.diag(np.diag(seen["B_init"]))) == 0
+    def real_space(loadings):
+        volumes = ppca_impl.ftu.get_idft3_real(jnp.asarray(np.asarray(loadings).T.reshape(2, 4, 4, 3)), (4, 4, 4))
+        return np.asarray(volumes, dtype=np.float64).reshape(2, -1)
 
-    # The eigenvalues are those of the held-out covariance; the subspace is the fitted one.
-    np.testing.assert_allclose(np.sort(np.asarray(S)), np.sort(np.linalg.eigvalsh(B_heldout)), rtol=1e-4)
-    U_out = np.asarray(U)
+    # The eigenvalues are those of the fitted covariance; the subspace is that of the joint loadings.
+    np.testing.assert_allclose(np.sort(np.asarray(S)), np.sort(np.linalg.eigvalsh(B_crossfit)), rtol=1e-4)
+    U_out, W_out = np.asarray(U), np.asarray(W)
     coefficients = np.linalg.lstsq(U_out, W_step, rcond=None)[0]
     np.testing.assert_allclose(U_out @ coefficients, W_step, atol=1e-3 * np.abs(W_step).max())
 
-    # The posteriors describe the same volumes as before the refit: W_fit z = U diag(sqrt(S)) z'.
+    # The latent covariance is fitted on the chosen images. Those of half-set k come with an
+    # orthonormal basis of the span of the loadings without half-set k.
+    np.testing.assert_array_equal(seen["statistics"][0]["images"], [2])
+    np.testing.assert_array_equal(seen["statistics"][1]["images"], [3, 7])
+    assert seen["n_statistics"] == 3
+    assert seen["B_init"].shape == (2, 2) and np.count_nonzero(seen["B_init"] - np.diag(np.diag(seen["B_init"]))) == 0
+    assert seen["fit_kwargs"]["learn_contrast_prior"] is True
+    for k in range(2):
+        basis = real_space(seen["statistics"][k]["loadings"])
+        np.testing.assert_allclose(64 * basis @ basis.T, np.eye(2), atol=1e-4)
+        without = real_space(seen["W_without"][k])
+        np.testing.assert_allclose(
+            np.linalg.lstsq(without.T, basis.T, rcond=None)[0].T @ without, basis, atol=1e-4 * np.abs(basis).max()
+        )
+
+    # The posteriors of half-set k are an E-step with that basis turned into loadings by the
+    # fitted covariance (basis @ C with C C^T = B, the same C as for the joint loadings), with the
+    # loadings taken as known.
+    for k in range(2):
+        np.testing.assert_array_equal(seen["posteriors"][k]["images"], [[0, 2, 4, 6, 8], [1, 3, 5, 7, 9]][k])
+        assert seen["posteriors"][k]["kwargs"]["loading_cov_shell"] is None
+        assert seen["posteriors"][k]["kwargs"]["contrast_mode"] == "none"
+        basis = real_space(seen["statistics"][k]["loadings"])
+        to_loadings = 64 * basis @ real_space(seen["posteriors"][k]["loadings"]).T
+        np.testing.assert_allclose(basis.T @ to_loadings, real_space(seen["posteriors"][k]["loadings"]).T, atol=1e-4)
+        np.testing.assert_allclose(to_loadings @ to_loadings.T, B_crossfit, rtol=1e-3, atol=1e-3)
+        # ... and the bases are aligned with that of the joint loadings: same map to the loadings.
+        joint_basis = real_space(W_out).T @ np.linalg.inv(to_loadings)
+        np.testing.assert_allclose(64 * joint_basis.T @ joint_basis, np.eye(2), atol=1e-3)
+        overlap = 64 * basis @ joint_basis
+        np.testing.assert_allclose(overlap, overlap.T, atol=1e-3)
+        assert np.all(np.linalg.eigvalsh(0.5 * (overlap + overlap.T)) > 0.5)
+    np.testing.assert_allclose(np.min(posterior_info["crossfit"]["subspace_cosines"], axis=1) < 0.999, True)
+    assert posterior_info["crossfit"]["n_iterations"] == 7 and posterior_info["crossfit"]["n_images"] == 3
+    assert posterior_info["crossfit"]["contrast_variance"] is None
+    np.testing.assert_allclose(posterior_info["mean_c"], 0.75)
+
+    # Returned per-image arrays are in the coordinates of (U, S): U diag(sqrt(S)) z' = W z.
     scaled_basis = U_out * np.sqrt(np.asarray(S))[None, :]
-    np.testing.assert_allclose(
-        scaled_basis @ expected_zs[0], W_step @ np.array([1.0, 2.0]), atol=1e-3 * np.abs(W_step).max()
-    )
-    np.testing.assert_allclose(
-        scaled_basis @ expected_zs[-1], W_step @ np.array([-1.0, 0.5]), atol=1e-3 * np.abs(W_step).max()
-    )
     assert expected_zs.shape == (10, 2) and second_moment_zs.shape == (10, 2, 2)
+    tolerance = 1e-3 * np.abs(W_out).max()
+    np.testing.assert_allclose(scaled_basis @ expected_zs[0], W_out @ np.array([-1.0, 0.5]), atol=tolerance)
+    np.testing.assert_allclose(
+        scaled_basis @ posterior_info["likelihood_mean"][-1], W_out @ np.array([4.0, -2.0]), atol=4 * tolerance
+    )
+    # A precision P of z gives the quadratic form z^T P z, which the change of coordinates keeps.
+    z_new = expected_zs[0].astype(np.float64)
+    np.testing.assert_allclose(
+        z_new @ posterior_info["likelihood_precision"][0] @ z_new, 5.0 * 1.0 + 7.0 * 0.25, rtol=1e-3
+    )
 
 
-def test_em_heldout_images_in_a_multi_mask_fit_keep_the_mask_groups(monkeypatch):
-    ppca_impl, dataset, W_initial, _W_step, _B, seen = _heldout_em_fixture(monkeypatch)
+def test_em_crossfit_passes_the_learned_contrast_prior_to_the_posteriors(monkeypatch):
+    ppca_impl, dataset, W_initial, _W_step, _B, seen = _crossfit_em_fixture(monkeypatch)
+
+    # The contrast is modelled from the fourth iteration on.
+    _, _, _, _, _, posterior_info = ppca_impl.EM(
+        dataset,
+        np.zeros(64, dtype=np.complex64),
+        W_initial,
+        np.ones((64, 2), dtype=np.float32),
+        EM_iter=4,
+        return_posterior_info=True,
+        contrast_mode="marginalize",
+        crossfit_images=np.arange(10),
+    )
+
+    assert seen["fit_kwargs"]["contrast_mode"] == "marginalize"
+    assert posterior_info["crossfit"]["contrast_variance"] == 0.04
+    for call in seen["posteriors"]:
+        assert call["kwargs"]["contrast_mode"] == "marginalize"
+        assert call["kwargs"]["contrast_mean"] == 1.0 and call["kwargs"]["contrast_variance"] == 0.04
+
+
+def test_em_crossfit_in_a_multi_mask_fit_keeps_the_mask_groups(monkeypatch):
+    ppca_impl, dataset, W_initial, _W_step, _B, seen = _crossfit_em_fixture(monkeypatch)
     assignment = np.array([0, 1], dtype=np.int32)
 
     ppca_impl.EM(
@@ -1199,7 +1466,7 @@ def test_em_heldout_images_in_a_multi_mask_fit_keep_the_mask_groups(monkeypatch)
         EM_iter=1,
         masks=np.ones((2, 4, 4, 4), dtype=np.float32),
         pc_mask_assignment=assignment,
-        heldout_images=np.array([2, 3]),
+        crossfit_images=np.array([2, 3]),
     )
     np.testing.assert_array_equal(seen["fit_kwargs"]["block_assignment"], assignment)
 
@@ -1210,13 +1477,13 @@ def test_em_heldout_images_in_a_multi_mask_fit_keep_the_mask_groups(monkeypatch)
         ({"refitb_every": 1}, "cannot be combined"),
         ({"projcov_every": 1}, "cannot be combined"),
         ({"update_noise": True}, "noise update"),
-        ({"heldout_images": np.arange(0, 10, 2)}, "both half-sets"),
-        ({"heldout_images": np.array([], dtype=np.int64)}, "must not be empty"),
+        ({"crossfit_images": np.arange(0, 10, 2)}, "both half-sets"),
+        ({"crossfit_images": np.array([], dtype=np.int64)}, "both half-sets"),
     ],
 )
-def test_em_refuses_unsupported_combinations_with_heldout_images(monkeypatch, overrides, message):
-    ppca_impl, dataset, W_initial, _W_step, _B, _seen = _heldout_em_fixture(monkeypatch)
-    arguments = {"heldout_images": np.array([2, 3]), **overrides}
+def test_em_refuses_unsupported_combinations_with_crossfit(monkeypatch, overrides, message):
+    ppca_impl, dataset, W_initial, _W_step, _B, _seen = _crossfit_em_fixture(monkeypatch)
+    arguments = {"crossfit_images": np.array([2, 3]), **overrides}
     with pytest.raises(ValueError, match=message):
         ppca_impl.EM(
             dataset,

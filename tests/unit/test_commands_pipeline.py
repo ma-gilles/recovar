@@ -920,55 +920,52 @@ def test_run_ppca_refinement_ignores_zero_frequency_in_the_fit_not_in_the_prior(
     np.testing.assert_allclose(seen["em"], [2.0e16, 3.0])
 
 
-def test_em_posteriors_follow_the_image_order_reported_by_the_em():
-    """With held-out images the EM lists the fitting images first, then the held-out ones."""
-    dataset = SimpleNamespace(halfset_indices=[np.array([0, 2, 4]), np.array([1, 3])])
-    image_order = np.array([0, 4, 1, 2, 3])
-    values = 10.0 + image_order
+def test_select_ppca_crossfit_images_draws_from_both_half_sets():
+    dataset = SimpleNamespace(n_images=40, halfset_indices=[np.arange(0, 40, 2), np.arange(1, 40, 2)])
 
-    (values_out,) = pipeline_cmd._em_posteriors_in_dataset_order(dataset, values, image_order=image_order)
-
-    np.testing.assert_array_equal(values_out, 10.0 + np.arange(5))
-
-
-def test_select_ppca_heldout_images_draws_from_both_half_sets():
-    dataset = SimpleNamespace(halfset_indices=[np.arange(0, 40, 2), np.arange(1, 40, 2)])
-
-    chosen = pipeline_cmd._select_ppca_heldout_images(dataset, 7)
-
+    np.testing.assert_array_equal(pipeline_cmd._select_ppca_crossfit_images(dataset), np.arange(40))
+    chosen = pipeline_cmd._select_ppca_crossfit_images(dataset, 7)
     assert chosen.size == 7 and np.unique(chosen).size == 7
     assert np.sum(chosen % 2 == 0) == 3 and np.sum(chosen % 2 == 1) == 4
-    np.testing.assert_array_equal(chosen, pipeline_cmd._select_ppca_heldout_images(dataset, 7))
-    with pytest.raises(ValueError, match="more than half of a half-set"):
-        pipeline_cmd._select_ppca_heldout_images(dataset, 22)
+    np.testing.assert_array_equal(chosen, pipeline_cmd._select_ppca_crossfit_images(dataset, 7))
+    # More than there are: all of them.
+    np.testing.assert_array_equal(pipeline_cmd._select_ppca_crossfit_images(dataset, 100), np.arange(40))
+    with pytest.raises(ValueError, match="must not be negative"):
+        pipeline_cmd._select_ppca_crossfit_images(dataset, -1)
 
 
-def test_run_ppca_refinement_passes_the_heldout_images_and_uses_their_order(monkeypatch):
-    """``--ppca-heldout-refit``: the EM gets the held-out images; its posteriors come back in its own order."""
+def _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, **arguments):
+    """Run ``_run_ppca_refinement`` on a stub EM that returns cross-fitted posteriors in EM order."""
     n_images, q = 8, 2
     dataset = SimpleNamespace(
         volume_shape=(2, 2, 2),
         volume_size=8,
         grid_size=2,
         voxel_size=1.0,
+        n_images=n_images,
         halfset_indices=[np.arange(0, n_images, 2), np.arange(1, n_images, 2)],
     )
+    order = np.concatenate(dataset.halfset_indices)
     seen = {}
 
     def _fake_em(dataset_, mean_estimate, W_init, W_prior, **kwargs):
-        heldout = np.asarray(kwargs["heldout_images"])
-        seen["heldout"] = heldout
-        order = np.concatenate([np.setdiff1d(np.arange(n_images), heldout), heldout])
-        seen["order"] = order
+        seen["crossfit_images"] = kwargs["crossfit_images"]
+        coords = np.stack([order, -order], axis=1).astype(np.float32)
+        posterior_info = {"mean_c": 1.0 + 0.01 * order.astype(np.float32)}
+        if kwargs["crossfit_images"] is not None:
+            posterior_info.update(
+                crossfit={"n_images": 4},
+                likelihood_mean=10.0 * coords,
+                likelihood_precision=np.tile(np.diag([2.0, 8.0]), (n_images, 1, 1)),
+            )
         return (
             np.ones((8, q), dtype=np.complex128),
-            np.ones(q, dtype=np.float64),
+            np.array([4.0, 1.0]),
             np.ones((8, q), dtype=np.complex128),
-            np.stack([order, -order], axis=1).astype(np.float32),
-            np.tile(np.eye(q, dtype=np.float32), (n_images, 1, 1))
-            + np.einsum("ni,nj->nij", np.stack([order, -order], axis=1), np.stack([order, -order], axis=1)),
+            coords,
+            np.tile(np.eye(q, dtype=np.float32), (n_images, 1, 1)) + np.einsum("ni,nj->nij", coords, coords),
             [{"Iteration": 0}],
-            {"mean_c": 1.0 + 0.01 * order.astype(np.float32), "image_order": order, "heldout_refit": {"n_images": 2}},
+            posterior_info,
         )
 
     monkeypatch.setattr(
@@ -977,25 +974,24 @@ def test_run_ppca_refinement_passes_the_heldout_images_and_uses_their_order(monk
         lambda *a, **k: {"W_prior": np.ones((8, q), dtype=np.float32)},
     )
     monkeypatch.setattr(pipeline_cmd.ppca_module, "EM", _fake_em)
-
+    options = dict(
+        ppca_zdim=q,
+        ppca_contrast_mode="auto",
+        correct_contrast=False,
+        ppca_em_iters=1,
+        use_complement_mask=False,
+        ppca_use_gridding_correction=True,
+        ppca_projected_covariance=False,
+        ppca_downsample_resolution="off",
+        tilt_series=False,
+    )
+    options.update(arguments)
     result = pipeline_cmd._run_ppca_refinement(
         dataset,
         SimpleNamespace(combined=np.zeros(8, dtype=np.complex64)),
         np.ones((2, 2, 2), dtype=np.float32),
         SimpleNamespace(zs_dim_to_test=[q]),
-        SimpleNamespace(
-            ppca_zdim=q,
-            ppca_contrast_mode="auto",
-            correct_contrast=True,
-            ppca_em_iters=1,
-            use_complement_mask=False,
-            ppca_use_gridding_correction=True,
-            ppca_projected_covariance=False,
-            ppca_downsample_resolution="off",
-            ppca_embed_use_em_contrasts=True,
-            ppca_heldout_refit=2,
-            tilt_series=False,
-        ),
+        SimpleNamespace(**options),
         batch_size=4,
         gpu_memory=40,
         covariance_options={"disc_type": "linear_interp", "disc_type_u": "linear_interp", "mask_images_in_proj": True},
@@ -1003,14 +999,42 @@ def test_run_ppca_refinement_passes_the_heldout_images_and_uses_their_order(monk
         zdim_for_rest=20,
         solvent_mask=np.ones((2, 2, 2), dtype=np.float32),
     )
+    return result, seen, n_images, q
 
-    assert seen["heldout"].size == 2 and np.sum(seen["heldout"] % 2) == 1
-    np.testing.assert_allclose(result["latent_coords"][q][:, 0], np.arange(n_images))
+
+def test_run_ppca_refinement_embeds_with_the_crossfitted_posteriors(monkeypatch):
+    """``--ppca-crossfit``: the EM gets the covariance images and its posteriors are the embedding."""
+    result, seen, n_images, q = _run_ppca_refinement_with_a_crossfitting_em(
+        monkeypatch, ppca_crossfit=True, ppca_crossfit_covariance_images=4
+    )
+
+    assert seen["crossfit_images"].size == 4 and np.sum(seen["crossfit_images"] % 2) == 2
+    assert result["embedding_source"] == "em_posteriors"
+    assert result["crossfit"] == {"n_images": 4}
+    # Dataset image order, in the coordinates x = sqrt(eigenvalue) z; no contrast model is needed.
+    np.testing.assert_allclose(result["latent_coords"][q][:, 0], 2.0 * np.arange(n_images))
     np.testing.assert_allclose(result["contrasts"][q], 1.0 + 0.01 * np.arange(n_images), rtol=1e-6)
-    assert result["heldout_refit"] == {"n_images": 2}
+    # The estimate with no latent prior and its precision, for the density estimators.
+    np.testing.assert_allclose(result["latent_coords_noreg"][q][:, 0], 20.0 * np.arange(n_images))
+    np.testing.assert_allclose(result["latent_coords_noreg"][q][:, 1], -10.0 * np.arange(n_images))
+    np.testing.assert_allclose(result["latent_precision_noreg"][q], np.tile(np.diag([0.5, 8.0]), (n_images, 1, 1)))
+    np.testing.assert_allclose(
+        result["latent_precision"][q], np.tile(np.diag([0.25, 1.0]), (n_images, 1, 1)), rtol=1e-5
+    )
 
 
-def test_select_ppca_heldout_images_takes_whole_tilt_series_particles():
+def test_run_ppca_refinement_uses_every_image_for_the_crossfit_covariance_by_default(monkeypatch):
+    _, seen, n_images, _ = _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit=True)
+
+    np.testing.assert_array_equal(seen["crossfit_images"], np.arange(n_images))
+
+
+def test_run_ppca_refinement_refuses_crossfit_covariance_images_without_crossfit(monkeypatch):
+    with pytest.raises(ValueError, match="needs --ppca-crossfit"):
+        _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit_covariance_images=4)
+
+
+def test_select_ppca_crossfit_images_takes_whole_tilt_series_particles():
     particles = [
         np.array([0, 1, 2]),
         np.array([3, 4]),
@@ -1021,14 +1045,14 @@ def test_select_ppca_heldout_images_takes_whole_tilt_series_particles():
     ]
     dataset = SimpleNamespace(
         tilt_series_flag=True,
+        n_images=12,
         tilt_particles=particles,
         halfset_local_group_indices=lambda k: np.array([[0, 2, 4], [1, 3, 5]][k]),
     )
 
-    chosen = pipeline_cmd._select_ppca_heldout_images(dataset, 2)
+    chosen = pipeline_cmd._select_ppca_crossfit_images(dataset, 2)
 
-    held_particles = [i for i, images in enumerate(particles) if np.isin(images, chosen).all()]
-    assert sorted(particle % 2 for particle in held_particles) == [0, 1]  # one particle from each half-set
-    assert chosen.size == sum(particles[i].size for i in held_particles)
-    with pytest.raises(ValueError, match="particles"):
-        pipeline_cmd._select_ppca_heldout_images(dataset, 4)
+    chosen_particles = [i for i, images in enumerate(particles) if np.isin(images, chosen).all()]
+    assert sorted(particle % 2 for particle in chosen_particles) == [0, 1]  # one particle from each half-set
+    assert chosen.size == sum(particles[i].size for i in chosen_particles)
+    np.testing.assert_array_equal(pipeline_cmd._select_ppca_crossfit_images(dataset, 0), np.arange(12))
