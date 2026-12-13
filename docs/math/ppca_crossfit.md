@@ -165,6 +165,75 @@ restricts it to $N$ images drawn at random, half from each half-set
 (`_select_ppca_crossfit_images`); $B$ has $q(q+1)/2$ parameters, so a few thousand
 images already determine it.
 
+## Noise scale of the latent statistic
+
+The model says that an image is $c\,A(\mu + \tilde U z)$ plus noise of unit variance (after
+whitening). An image enters the latent model only through its projection on the span of
+$A\mu$ and $A\tilde U$, the statistic and its Gram matrix
+
+$$
+s_i = \begin{pmatrix} (A_i\mu)^T y_i \\ g_i \end{pmatrix},\qquad
+\Gamma_i = \begin{pmatrix} |A_i\mu|^2 & h_i^T \\ h_i & H_i \end{pmatrix},\qquad
+s_i \mid c, z \sim N\big(\Gamma_i\theta,\ \Gamma_i\big),\quad \theta = (c,\ c z)
+$$
+
+(without a contrast, $s_i = g_i - h_i$ and $\Gamma_i = H_i$). Whatever the $q$ components
+leave out is also projected on that span: heterogeneity outside the components, and the
+interpolation error of the projections. It adds to the variance of $s_i$, and a fit of $B$
+alone attributes it to the latent variables: $\hat B$ comes out too large and the
+posteriors are regularised too little. Measured with the true coordinates $a_i$ on
+synthetic data, $(g_i - h_i - H_i a_i)^T H_i^{-1} (g_i - h_i - H_i a_i)/q$ averages 1.4 to
+1.5 where ten components hold three quarters of the variance and 2.2 to 8.5 where they
+hold a third, in place of 1.
+
+`learn_noise_scale` (`--ppca-crossfit-noise-scale`) gives the statistic the noise
+$\tau\,\Gamma_i$ with one scalar $\tau$ for the dataset, estimated with $B$ and $s^2$ by
+maximum likelihood of the statistics:
+
+$$
+(\hat\tau, \hat B, \hat s^2) = \arg\max \sum_i \log \int N\big(s_i;\ \Gamma_i\theta,\ \tau\Gamma_i\big)\,
+p(z \mid B)\,p(c \mid s^2)\,dz\,dc .
+$$
+
+$N(s;\Gamma\theta,\tau\Gamma) \propto \tau^{-d/2}\exp\!\big(-\tfrac{1}{2\tau}s^T\Gamma^{-1}s\big)
+\exp\!\big(\tfrac1\tau(s^T\theta - \tfrac12\theta^T\Gamma\theta)\big)$ with $d = q + 1$ ($q$ without a
+contrast): for a fixed $\tau$ this is the likelihood above with every statistic divided
+by $\tau$ and the image norm $|y_i|^2$ replaced by that of its projection,
+$s_i^T\Gamma_i^{-1}s_i$, so the same EM fits $(B, s^2)$. $\tau$ is found by a bounded
+one-dimensional search over $\log\tau \ge 0$, each value with its own fit
+(`_fit_latent_covariance`); $\tau = 1$ is evaluated itself, so the result is exactly the
+fit without a scale when the likelihood asks for no more. The likelihood of the whole image is not used for $\tau$: it
+would measure the noise level over all pixels, almost all of which are outside the span
+and unaffected. The posteriors are then computed with the noise variance of every image
+multiplied by $\hat\tau$ (`_latent_posteriors`), which is the posterior of $(c, z)$ under
+that model, and $\hat\tau$ is returned in `posterior_info["crossfit"]["noise_scale"]`.
+
+One scalar is the simplest such model: the variance added by what the components leave
+out is not exactly proportional to $\Gamma_i$. Measured against the true coordinates on a
+synthetic set of 100 states, the error of the maximum-likelihood coordinates is 7 to 13
+times the noise variance in every component where the likelihood gives $\hat\tau = 9.6$, and
+5 to 6 times after removing the mean error of each state: about a third of the excess is
+a displacement of the state, the same for all its images. The posterior mean is
+compared with the true coordinate, for which all of it is error, and $\hat\tau$ is used
+there. The likelihood term returned for density estimators (`latent_precision_noreg`)
+keeps the precision of the image noise alone, $c^2 H$: a deconvolution with the noise
+multiplied by $\hat\tau$ treats the displacement of a state as noise and gave a worse
+density on that set (error 0.48 against 0.25; 0.23 at the best scale, near 2).
+
+$\tau$ is constrained to $\tau \ge 1$: it is variance added to the image noise by what the
+components leave out, and an error of the noise estimate is not its business. The
+constraint matters with a contrast prior. $B$ and $\tau$ are separated only by the
+variation of $\Gamma_i$ between images ($\Gamma_i B \Gamma_i + \tau\Gamma_i$), and a contrast
+variance multiplies the signal part alone, so a large $s^2$ imitates coordinates with heavier
+tails than a Gaussian and leaves too much variance explained in the mean direction, which a
+small $\tau$ then takes back. On the same 100-state set fitted with a contrast prior (true
+contrast constant, true $\tau$ 2.2 from the true coordinates) the unconstrained maximum was
+$\hat s = 0.43$, $\hat\tau = 0.69$, and the embedding was worse than without a scale (0.487
+against 0.521). With a contrast prior the estimate is low in general (1.09 where the truth
+is 1.49 on the antibody set), so the scale then corrects less than it should.
+
+Not available with a profiled contrast, which has no marginal likelihood.
+
 ## Posteriors and embedding
 
 The returned posteriors of every image are an E-step under $(\hat B, \hat s^2)$ with the
@@ -174,6 +243,20 @@ returns the likelihood of the latent on its own: at the posterior-mean contrast 
 $p(y \mid z, c)$ is Gaussian in $z$ with precision $c^2 H$ and mean
 $(c^2 H)^{-1}(c\,g - c^2 h)$. These fill `latent_coords_noreg` and
 `latent_precision_noreg`.
+
+Under the loadings of the other half-set the volume of an image is
+$\mu + \tilde U_{-k} w$, a point of their span, and the posterior above is that of $w$.
+The stored basis is $U$, so what is returned is the posterior of the coordinates of that
+volume along $U$, $z = U^T \tilde U_{-k}\, w$: a linear map $M_k = U^T \tilde U_{-k}$ of a
+Gaussian, with mean $M_k E[w]$ and covariance $M_k \,\mathrm{Cov}(w)\, M_k^T$ (`EM`,
+`_map_posteriors`); the likelihood term has mean $M_k \hat w$ and precision
+$M_k^{-T} (c^2 H) M_k^{-1}$. Without this map the coordinates of the two half-sets would
+refer to two different bases, and their difference would be an error of the embedding:
+on eight synthetic runs the map raised the embedding score by 0.005 to 0.04. Where
+$W_{-k}$ reproduces a stored component with a small cosine, the map shrinks that
+coordinate and its variance by the cosine: the model that did not see the image says
+that its volume has little of that component. $M_k$ is returned in the coordinates of the
+stored basis as `posterior_info["crossfit"]["fold_to_stored_coordinates"]`.
 
 ## Multi-mask fits
 
@@ -192,11 +275,30 @@ per particle when a contrast model is on. The embedding of tilt series is still 
 per-particle embedding of the pipeline with the joint basis: it takes the cross-fitted
 eigenvalues but keeps bias 3.
 
+## More than two folds
+
+With two folds each image is compared with loadings estimated from half of the images.
+When a component is limited by the number of images rather than by overfit, the
+half-data loadings miss part of it and the embedding loses accuracy; the cosines above
+show it. `crossfit_folds = K > 2` (`--ppca-crossfit-folds K`) is the same construction
+with $K$ folds: each half-set is split at random into $K$ parts, fold $f$ is part $f$ of
+both half-sets (`_crossfit_folds`; a tilt-series particle stays in one fold), $W_{-f}$ is
+fitted on the other $K - 1$ folds from the same start, and everything above holds with
+"half-set $k$" replaced by "fold $f$". The loadings an image is scored with then use a
+fraction $(K-1)/K$ of the images, and the difference between $W_{-f}$ and $W$ shrinks
+like $1/\sqrt{K-1}$. The price is $K$ extra EM runs on $(K-1)/K$ of the images, against
+two on half of them.
+
+The bases $\tilde U_{-f}$ differ from $U$ and from each other; the returned posteriors
+are mapped to the stored basis fold by fold as described under "Posteriors and
+embedding" (`fold_of_image` gives the fold of each image).
+
 ## Limits
 
-- Two folds (the half-sets). Each image is compared with loadings estimated from half
+- With two folds (the default) each image is compared with loadings estimated from half
   of the images, which costs accuracy when the loadings are limited by the number of
-  images rather than by overfit.
-- The fit takes about twice the time of the EM without cross-fitting.
+  images rather than by overfit. More folds reduce this at the price of more EM runs.
+- The fit takes about twice the time of the EM without cross-fitting with two folds, and
+  about $K + 1$ times with $K > 2$.
 - The noise update (`update_noise`) and the in-sample refinements (`refitb_every`,
   `projcov_every`) are refused together with cross-fitting.

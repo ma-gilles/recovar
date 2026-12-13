@@ -967,6 +967,8 @@ def _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, **arguments):
 
     def _fake_em(dataset_, mean_estimate, W_init, W_prior, **kwargs):
         seen["crossfit_images"] = kwargs["crossfit_images"]
+        seen["crossfit_folds"] = kwargs["crossfit_folds"]
+        seen["crossfit_noise_scale"] = kwargs["crossfit_noise_scale"]
         coords = np.stack([order, -order], axis=1).astype(np.float32)
         posterior_info = {"mean_c": 1.0 + 0.01 * order.astype(np.float32)}
         if kwargs["crossfit_images"] is not None:
@@ -1049,6 +1051,28 @@ def test_run_ppca_refinement_uses_every_image_for_the_crossfit_covariance_by_def
 def test_run_ppca_refinement_refuses_crossfit_covariance_images_without_crossfit(monkeypatch):
     with pytest.raises(ValueError, match="needs --ppca-crossfit"):
         _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit_covariance_images=4)
+
+
+def test_run_ppca_refinement_passes_the_number_of_crossfit_folds(monkeypatch):
+    _, seen, _, _ = _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit=True)
+    assert seen["crossfit_folds"] == 2
+    _, seen, _, _ = _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit=True, ppca_crossfit_folds=5)
+    assert seen["crossfit_folds"] == 5
+    with pytest.raises(ValueError, match="--ppca-crossfit-folds needs --ppca-crossfit"):
+        _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit_folds=5)
+    with pytest.raises(ValueError, match="at least 2"):
+        _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit=True, ppca_crossfit_folds=1)
+
+
+def test_run_ppca_refinement_passes_the_crossfit_noise_scale_option(monkeypatch):
+    _, seen, _, _ = _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit=True)
+    assert seen["crossfit_noise_scale"] is False
+    _, seen, _, _ = _run_ppca_refinement_with_a_crossfitting_em(
+        monkeypatch, ppca_crossfit=True, ppca_crossfit_noise_scale=True
+    )
+    assert seen["crossfit_noise_scale"] is True
+    with pytest.raises(ValueError, match="--ppca-crossfit-noise-scale needs --ppca-crossfit"):
+        _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit_noise_scale=True)
 
 
 def test_select_ppca_crossfit_images_takes_whole_tilt_series_particles():

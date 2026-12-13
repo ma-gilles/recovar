@@ -1056,6 +1056,14 @@ def _rotate_posteriors_to_basis(expected_zs, second_moment_zs, Vt):
     return mean.astype(np.float32), second.astype(np.float32)
 
 
+def _map_posteriors(expected_zs, second_moment_zs, maps):
+    """Posterior moments of ``M_n z`` from those of ``z``, with one matrix ``M_n`` per image."""
+    maps = np.asarray(maps, dtype=np.float64)
+    mean = np.einsum("nab,nb->na", maps, np.asarray(expected_zs, dtype=np.float64))
+    second = np.einsum("nab,nbc,ndc->nad", maps, np.asarray(second_moment_zs, dtype=np.float64), maps)
+    return mean.astype(np.float32), second.astype(np.float32)
+
+
 def _orthonormalize_W_to_basis(W_half, volume_shape):
     """Orthonormalise a half-Fourier loading matrix in real space.
 
@@ -1282,6 +1290,7 @@ class LatentCovarianceFit(NamedTuple):
     n_iterations: int
     contrast_variance: float
     log_likelihood: float
+    noise_scale: float = 1.0
 
 
 def _dataset_of_images(dataset, local_image_indices):
@@ -1292,6 +1301,36 @@ def _dataset_of_images(dataset, local_image_indices):
     if dataset.prefers_independent_halfset_datasets():
         return dataset.reload_from_original_images(dataset.original_image_indices_from_local(local_image_indices))
     return dataset.subset(local_image_indices)
+
+
+def _crossfit_folds(dataset, n_folds, seed=0):
+    """Folds of the cross-fit: for each fold, its local image indices in each of the two half-sets.
+
+    Two folds are the two half-sets. More folds split each half-set at random into ``n_folds``
+    parts of nearly equal size, fold ``f`` being part ``f`` of both half-sets, so that a fit without
+    a fold keeps images of both. The tilt images of a particle stay in one fold.
+    """
+    n_folds = int(n_folds)
+    if n_folds < 2:
+        raise ValueError(f"cross-fitting needs at least two folds, got {n_folds}")
+    halves = [np.asarray(dataset.halfset_local_image_indices(k), dtype=np.int64) for k in range(2)]
+    if n_folds == 2:
+        empty = np.zeros(0, dtype=np.int64)
+        return [[halves[0], empty], [empty, halves[1]]]
+    rng = np.random.default_rng(seed)
+    tilt_series = bool(getattr(dataset, "tilt_series_flag", False))
+    folds = [[None, None] for _ in range(n_folds)]
+    for k in range(2):
+        if tilt_series:
+            particles = dataset.tilt_particles
+            units = [np.asarray(particles[int(p)], dtype=np.int64) for p in dataset.halfset_local_group_indices(k)]
+        else:
+            units = halves[k]
+        if len(units) < n_folds:
+            raise ValueError(f"half-set {k} has {len(units)} particles, fewer than the {n_folds} cross-fit folds")
+        for fold, part in zip(folds, np.array_split(rng.permutation(len(units)), n_folds)):
+            fold[k] = np.sort(np.concatenate([units[int(u)] for u in part]) if tilt_series else units[part])
+    return folds
 
 
 def _latent_posteriors(
@@ -1308,6 +1347,7 @@ def _latent_posteriors(
     contrast_mean,
     contrast_variance,
     loading_cov_shell,
+    noise_scale=1.0,
 ):
     """E-step alone, for every image of ``dataset``, in the coordinates of ``W_half``.
 
@@ -1315,13 +1355,17 @@ def _latent_posteriors(
     ``E[c | y]``, and the likelihood of the latent on its own at the posterior-mean contrast ``c``.
     ``p(y | z, c)`` is Gaussian in ``z`` with precision ``c^2 H`` and mean
     ``(c^2 H)^-1 (c g - c^2 h)``: the estimate and precision with no latent prior, which is what a
-    density estimator that deconvolves the per-image noise needs.
+    density estimator that deconvolves the per-image noise needs. ``noise_scale`` multiplies the
+    noise variance of every image (the scale estimated by :func:`_fit_latent_covariance`).
     """
     means, second_moments, mean_cs, likelihood_means, likelihood_precisions = [], [], [], [], []
     for batch_half, ctf_params, rotation_matrices, translations, image_indices in _iter_processed_batches_half(
         dataset, batch_size
     ):
         moments = {}
+        noise_variance = dataset.noise.get_half(image_indices)
+        if noise_scale != 1.0:
+            noise_variance = noise_variance * noise_scale
         _, _, ez_batch, smz_batch, _, _, mean_c, _, _, _ = E_M_step_batch_half(
             batch_half,
             None,
@@ -1335,7 +1379,7 @@ def _latent_posteriors(
             dataset.volume_shape,
             dataset.grid_size,
             dataset.voxel_size,
-            dataset.noise.get_half(image_indices),
+            noise_variance,
             dataset.ctf_evaluator,
             compute_ll=False,
             disc_type_mean=disc_type_mean,
@@ -1435,6 +1479,7 @@ def _fit_latent_covariance(
     contrast_mean=1.0,
     contrast_variance=np.inf,
     learn_contrast_prior=False,
+    learn_noise_scale=False,
     block_assignment=None,
     max_iters=1000,
     rtol=1e-6,
@@ -1452,6 +1497,20 @@ def _fit_latent_covariance(
 
     ``block_assignment``: group of each component. Components of different groups are kept
     uncorrelated (``B`` block diagonal), which is the constrained maximum-likelihood update.
+
+    ``learn_noise_scale``: the images enter the latent model only through their projection on the
+    span of the projected mean and components, the statistic ``s = (t, g)`` with Gram matrix
+    ``Gamma = [[nu, h^T], [h, H]]`` (``g - h`` and ``H`` without a contrast). The model says
+    ``s ~ N(Gamma theta, Gamma)`` with ``theta = (c, c z)``. Variance that the components leave
+    out (heterogeneity outside their span, interpolation error) adds to the noise of ``s``, and a
+    fit that does not know it puts it in ``B``. With this option the noise of the statistic is
+    ``tau Gamma`` and the scalar ``tau >= 1`` is estimated with ``B`` by maximum likelihood of the
+    statistic: a bounded one-dimensional search over ``log tau``, each value with its own fit of
+    ``B`` (docs/math/ppca_crossfit.md). ``tau`` is variance added to the image noise, so it is not
+    allowed below 1: with a contrast prior and coordinates far from Gaussian the unconstrained
+    maximum can be (0.69 on a set of 100 unrelated molecules whose true value is 2.2). Not available with a profiled contrast, which has no
+    marginal likelihood. ``log_likelihood`` is then that of the statistic, and ``n_iterations``
+    counts the EM steps of all the fits.
 
     The EM map is accelerated by squared extrapolation (SQUAREM; Varadhan and Roland 2008): two EM
     steps define an extrapolated point, which is kept only if it is a valid covariance whose
@@ -1471,6 +1530,25 @@ def _fit_latent_covariance(
         same_block = assignment[:, None] == assignment[None, :]
     with_contrast = contrast_mode != "none"
     learn_contrast_prior = bool(learn_contrast_prior) and with_contrast
+    learn_noise_scale = bool(learn_noise_scale)
+    if learn_noise_scale and contrast_mode == "profile":
+        raise ValueError("the noise scale of the latent statistic cannot be estimated with a profiled contrast")
+    n_images = H.shape[0]
+
+    def restricted_norm(gram, statistic):
+        # s^T Gamma^-1 s: the squared norm of the whitened image projected on the span. The mean
+        # and the components have unrelated scales (condition number of Gamma near 1e9), so Gamma is
+        # first scaled to a unit diagonal. The ridge only keeps the solve defined for an image
+        # that does not constrain a direction; it lowers the norm, and a norm below what the fit
+        # explains is a likelihood gain proportional to 1/tau, so it has to stay negligible.
+        diagonal = np.einsum("nii->ni", gram)
+        scale = np.where(diagonal > 0.0, 1.0 / np.sqrt(np.where(diagonal > 0.0, diagonal, 1.0)), 0.0)
+        scaled_gram = gram * scale[:, :, None] * scale[:, None, :] + 1e-12 * np.eye(gram.shape[-1])
+        scaled_statistic = statistic * scale
+        return np.einsum(
+            "ni,ni->n", scaled_statistic, np.linalg.solve(scaled_gram, scaled_statistic[..., None])[..., 0]
+        )
+
     if with_contrast:
         from recovar.ppca import contrast_posterior
 
@@ -1478,39 +1556,51 @@ def _fit_latent_covariance(
         h = np.asarray(stats["h"], dtype=np.float64)
         # Double precision: in single precision the EM steps stop decreasing at a relative change
         # of about 1e-6, the stopping threshold, and the likelihoods cannot be compared.
-        scalars = {name: jnp.asarray(stats[name], dtype=jnp.float64) for name in ("t", "nu", "y_norm_sq")}
+        scalars = {name: np.asarray(stats[name], dtype=np.float64) for name in ("t", "nu", "y_norm_sq")}
+        if learn_noise_scale:
+            # Likelihood of the statistic: the image norm is replaced by that of its projection.
+            gram = np.zeros((n_images, q + 1, q + 1))
+            gram[:, 0, 0] = scalars["nu"]
+            gram[:, 0, 1:] = gram[:, 1:, 0] = h
+            gram[:, 1:, 1:] = H
+            scalars["y_norm_sq"] = restricted_norm(gram, np.concatenate([scalars["t"][:, None], g], axis=1))
         nodes = None if contrast_grid is None else jnp.asarray(contrast_grid)
         weights = None if contrast_weights is None else jnp.asarray(contrast_weights)
+    elif learn_noise_scale:
+        linear_norm = float(np.sum(restricted_norm(H, linear)))
+    statistic_size = q + 1 if with_contrast else q
     if learn_contrast_prior:
         contrast_mean = 1.0
 
-    def em_step(B, s2):
+    def em_step(B, s2, noise_scale=1.0):
         """One EM step from ``(B, s2)``: the updated pair and the log-likelihood at ``(B, s2)``.
 
-        The log-likelihood leaves out terms that do not depend on ``(B, s2)``.
+        The log-likelihood leaves out terms that do not depend on ``(B, s2)``. ``noise_scale``
+        divides every statistic.
         """
         # Coordinates z = L z' in which the prior of z' is the identity.
         L = np.linalg.cholesky(B)
         s2_new = s2
+        rotated_H = np.matmul(np.matmul(L.T, H), L) / noise_scale
         if not with_contrast:
-            precision = np.eye(q)[None] + np.einsum("ji,njk,kl->nil", L, H, L)
-            rotated = linear @ L
+            precision = np.eye(q)[None] + rotated_H
+            rotated = linear @ L / noise_scale
             covariance = np.linalg.inv(precision)
             mean = np.einsum("nij,nj->ni", covariance, rotated)
             second_moment = np.mean(covariance + mean[:, :, None] * mean[:, None, :], axis=0)
             log_likelihood = 0.5 * float(np.sum(rotated * mean) - np.sum(np.linalg.slogdet(precision)[1]))
         else:
             result = contrast_posterior.solve_latent_posterior(
-                H=jnp.asarray(np.einsum("ji,njk,kl->nil", L, H, L), dtype=jnp.float64),
-                g=jnp.asarray(g @ L, dtype=jnp.float64),
-                h=jnp.asarray(h @ L, dtype=jnp.float64),
+                H=jnp.asarray(rotated_H, dtype=jnp.float64),
+                g=jnp.asarray(g @ L / noise_scale, dtype=jnp.float64),
+                h=jnp.asarray(h @ L / noise_scale, dtype=jnp.float64),
                 lambdas=jnp.ones(q, dtype=jnp.float64),
                 contrast_mode=contrast_mode,
                 contrast_nodes=nodes,
                 contrast_weights=weights,
                 contrast_mean=contrast_mean,
                 contrast_variance=s2,
-                **scalars,
+                **{name: jnp.asarray(value / noise_scale, dtype=jnp.float64) for name, value in scalars.items()},
             )
             second_moment = np.mean(np.asarray(result.second_moment_z, dtype=np.float64), axis=0)
             log_likelihood = None
@@ -1537,42 +1627,78 @@ def _fit_latent_covariance(
             return False
         return True
 
-    B = np.array(B_init, dtype=np.float64)
-    B = 0.5 * (B + B.T) + 1e-12 * np.trace(B) / q * np.eye(q)
-    s2 = float(contrast_variance)
     accelerate = contrast_mode != "profile"
-    log_likelihood = None
-    n_iterations = 0
-    while n_iterations < max_iters:
-        B1, s2_1, log_likelihood = em_step(B, s2)
-        n_iterations += 1
-        change = np.linalg.norm(B1 - B) / np.linalg.norm(B)
-        if change < rtol or n_iterations >= max_iters:
-            B, s2 = B1, s2_1
-            break
-        B2, s2_2, log_likelihood_1 = em_step(B1, s2_1)
-        n_iterations += 1
-        log_likelihood = log_likelihood_1
-        # Squared extrapolation of the EM map through (B, B1, B2). The contrast variance is not
-        # extrapolated: it keeps its value after the two EM steps.
-        first = B1 - B
-        second = B2 - 2.0 * B1 + B
-        accepted = False
-        if accelerate and np.linalg.norm(second) > 0.0 and n_iterations < max_iters:
-            step = max(np.linalg.norm(first) / np.linalg.norm(second), 1.0)
-            B_try = B + 2.0 * step * first + step**2 * second
-            if is_covariance(B_try):
-                B3, s2_3, log_likelihood_try = em_step(B_try, s2_2)
-                n_iterations += 1
-                if log_likelihood_try >= log_likelihood_1:
-                    B, s2, log_likelihood, accepted = B3, s2_3, log_likelihood_try, True
-        if not accepted:
-            B, s2 = B2, s2_2
+
+    def fit_covariance(B, s2, noise_scale=1.0):
+        """``(B, s2, log-likelihood at an earlier iterate, number of EM steps)`` at a fixed noise scale."""
+        log_likelihood = None
+        n_iterations = 0
+        while n_iterations < max_iters:
+            B1, s2_1, log_likelihood = em_step(B, s2, noise_scale)
+            n_iterations += 1
+            change = np.linalg.norm(B1 - B) / np.linalg.norm(B)
+            if change < rtol or n_iterations >= max_iters:
+                B, s2 = B1, s2_1
+                break
+            B2, s2_2, log_likelihood_1 = em_step(B1, s2_1, noise_scale)
+            n_iterations += 1
+            log_likelihood = log_likelihood_1
+            # Squared extrapolation of the EM map through (B, B1, B2). The contrast variance is not
+            # extrapolated: it keeps its value after the two EM steps.
+            first = B1 - B
+            second = B2 - 2.0 * B1 + B
+            accepted = False
+            if accelerate and np.linalg.norm(second) > 0.0 and n_iterations < max_iters:
+                step = max(np.linalg.norm(first) / np.linalg.norm(second), 1.0)
+                B_try = B + 2.0 * step * first + step**2 * second
+                if is_covariance(B_try):
+                    B3, s2_3, log_likelihood_try = em_step(B_try, s2_2, noise_scale)
+                    n_iterations += 1
+                    if log_likelihood_try >= log_likelihood_1:
+                        B, s2, log_likelihood, accepted = B3, s2_3, log_likelihood_try, True
+            if not accepted:
+                B, s2 = B2, s2_2
+        return B, s2, log_likelihood, n_iterations
+
+    B_start = np.array(B_init, dtype=np.float64)
+    B_start = 0.5 * (B_start + B_start.T) + 1e-12 * np.trace(B_start) / q * np.eye(q)
+    s2_start = float(contrast_variance)
+    noise_scale = 1.0
+    if not learn_noise_scale:
+        B, s2, log_likelihood, n_iterations = fit_covariance(B_start, s2_start)
+    else:
+        from scipy import optimize
+
+        fits = []
+
+        def negative_log_likelihood(log_noise_scale):
+            # Likelihood of the statistic at this noise scale, maximised over (B, s2).
+            tau = float(np.exp(log_noise_scale))
+            B_tau, s2_tau, _, n_steps = fit_covariance(B_start, s2_start, tau)
+            value = em_step(B_tau, s2_tau, tau)[2] - 0.5 * n_images * statistic_size * np.log(tau)
+            if not with_contrast:
+                value -= 0.5 * linear_norm / tau
+            fits.append((value, tau, B_tau, s2_tau, n_steps + 1))
+            return -value
+
+        # tau >= 1: the scale stands for variance added to the image noise. tau = 1 is evaluated
+        # itself, so a likelihood that does not ask for more returns the fit without a scale.
+        # The likelihood is flat near its maximum, so log(tau) to 0.05 is more than the data resolve.
+        negative_log_likelihood(0.0)
+        optimize.minimize_scalar(
+            negative_log_likelihood,
+            bounds=(0.0, np.log(1024.0)),
+            method="bounded",
+            options={"xatol": 0.05},
+        )
+        n_iterations = sum(fit[4] for fit in fits)
+        log_likelihood, noise_scale, B, s2, _ = max(fits, key=lambda fit: fit[0])
     return LatentCovarianceFit(
         B=B,
         n_iterations=n_iterations,
         contrast_variance=s2 if with_contrast else float("nan"),
         log_likelihood=float("nan") if log_likelihood is None else log_likelihood,
+        noise_scale=noise_scale,
     )
 
 
@@ -1599,12 +1725,14 @@ def _diagonalize_latent_covariance(B, block_assignment=None):
 def _orthonormal_basis_aligned_with(W_half, U_real, volume_shape, pc_mask_assignment=None):
     """The orthonormal basis of the span of ``W_half`` closest to the orthonormal basis ``U_real``.
 
-    Returns ``(to_basis, cosines)``: ``W_half @ to_basis`` is orthonormal (same convention as
-    :func:`_orthonormalize_W_to_basis`) and, among the orthonormal bases of that span, the nearest
-    to ``U_real`` in the least-squares sense (orthogonal Procrustes: the polar factor of the Gram
-    matrix between the two bases). ``cosines`` are the cosines of the principal angles between
-    the two spans. With mask groups the alignment is done group by group, so that components of
-    different groups are not mixed.
+    Returns ``(to_basis, cosines, overlap)``: ``W_half @ to_basis`` is orthonormal (same convention
+    as :func:`_orthonormalize_W_to_basis`) and, among the orthonormal bases of that span, the
+    nearest to ``U_real`` in the least-squares sense (orthogonal Procrustes: the polar factor of
+    the Gram matrix between the two bases). ``cosines`` are the cosines of the principal angles
+    between the two spans. ``overlap[j, m]`` is the inner product of vector ``j`` of that basis with
+    vector ``m`` of ``U_real``, so a volume with coordinates ``y`` in the basis has coordinates
+    ``overlap.T @ y`` along ``U_real``. With mask groups the alignment is done group by group, so
+    that components of different groups are not mixed.
     """
     if pc_mask_assignment is None:
         own_real, s_own, Vt_own = _orthonormalize_W_to_basis(W_half, volume_shape)
@@ -1624,7 +1752,7 @@ def _orthonormal_basis_aligned_with(W_half, U_real, volume_shape, pc_mask_assign
         left, singular_values, right_t = np.linalg.svd(gram[np.ix_(group, group)])
         rotation[np.ix_(group, group)] = left @ right_t
         cosines[group] = singular_values
-    return to_own @ rotation, cosines
+    return to_own @ rotation, cosines, rotation.T @ gram
 
 
 def _crossfit_latent_model(
@@ -1642,6 +1770,7 @@ def _crossfit_latent_model(
     contrast_weights=None,
     contrast_mean=1.0,
     contrast_variance=np.inf,
+    learn_noise_scale=False,
     max_iters=1000,
 ):
     """Latent covariance and contrast prior from images whose loadings did not see them.
@@ -1654,7 +1783,8 @@ def _crossfit_latent_model(
     shrinkage and gives all images the same latent coordinates. With these bases fixed, the
     maximum-likelihood covariance ``B`` of the coordinates has neither bias
     (:func:`_fit_latent_covariance`); with a contrast model the variance of the contrast prior
-    ``N(1, s2)`` is estimated with it. With ``B = R diag(s_refit) R^T`` the loadings become
+    ``N(1, s2)`` is estimated with it, and with ``learn_noise_scale`` the noise scale of the
+    latent statistic (``info["noise_scale"]``). With ``B = R diag(s_refit) R^T`` the loadings become
     ``(U R) diag(sqrt(s_refit))``, and likewise for each re-estimated basis.
     See docs/math/ppca_crossfit.md.
 
@@ -1666,7 +1796,7 @@ def _crossfit_latent_model(
     else:
         U_real, s_fit, _ = _orthonormalize_W_to_basis_multimask(W_half, volume_shape, pc_mask_assignment)
     q = U_real.shape[0]
-    to_bases, cosines = zip(
+    to_bases, cosines, overlaps = zip(
         *(
             _orthonormal_basis_aligned_with(loadings, U_real, volume_shape, pc_mask_assignment)
             for _, loadings in datasets_and_loadings
@@ -1695,6 +1825,7 @@ def _crossfit_latent_model(
         contrast_mean=contrast_mean,
         contrast_variance=contrast_variance,
         learn_contrast_prior=True,
+        learn_noise_scale=learn_noise_scale,
         block_assignment=pc_mask_assignment,
         max_iters=max_iters,
     )
@@ -1715,9 +1846,13 @@ def _crossfit_latent_model(
         "s_refit": s_refit,
         "contrast_variance": float(fit.contrast_variance) if contrast_mode != "none" else None,
         "log_likelihood": float(fit.log_likelihood),
+        "noise_scale": float(fit.noise_scale),
         # Cosines of the principal angles between the span of each re-estimated loadings and that
         # of the loadings fitted on every image.
         "subspace_cosines": np.stack(cosines),
+        # For each re-estimated basis ``V R``: the map from coordinates in it to the coordinates of
+        # the same volume along the basis ``U R`` of the returned loadings (orthogonal projection).
+        "to_joint_coordinates": np.stack([R.T @ overlap.T @ R for overlap in overlaps]),
     }
     return W_refit, crossfit_loadings, info
 
@@ -1821,6 +1956,8 @@ def EM(
     noise_update_ema=0.5,
     loading_uncertainty=False,
     crossfit_images=None,
+    crossfit_folds=2,
+    crossfit_noise_scale=False,
     fit_datasets=None,
 ):
     """Run EM for L2-regularized PPCA.
@@ -1855,6 +1992,17 @@ def EM(
             under the loadings fitted without its half-set (:func:`_crossfit_latent_model`), and
             the returned posteriors of every image are an E-step under that model with the
             loadings fitted without its half-set. Costs about one more EM run.
+        crossfit_folds: Number of folds of the cross-fit. With the default 2 the folds are the
+            half-sets, as described above. With more, each half-set is split at random into that
+            many parts (:func:`_crossfit_folds`) and "without its half-set" becomes "without its
+            fold": the loadings that an image is scored with are fitted on ``(K - 1) / K`` of the
+            images in place of half of them, for ``K`` more EM runs in place of two half-size ones.
+
+        crossfit_noise_scale: With cross-fitting, also estimate the noise scale of the latent
+            statistic (``learn_noise_scale`` of :func:`_fit_latent_covariance`): variance that the
+            components leave out then goes to the noise of each image's latent instead of the
+            latent covariance, and the posteriors are computed with the image noise multiplied by
+            that scale.
 
         fit_datasets: Datasets whose images the loadings are fitted on, in place of the two
             half-sets of ``experiment_dataset`` (used for the fits without a half-set). The
@@ -1914,12 +2062,14 @@ def EM(
         if update_noise:
             raise ValueError("cross-fitting cannot be combined with the noise update")
         crossfit_images = np.unique(np.asarray(crossfit_images, dtype=np.int64))
-        per_halfset = [
-            np.intersect1d(experiment_dataset.halfset_local_image_indices(k), crossfit_images) for k in range(2)
-        ]
-        if min(indices.size for indices in per_halfset) == 0:
-            raise ValueError("cross-fitting needs images of both half-sets to fit the latent covariance")
-        covariance_datasets = [_dataset_of_images(experiment_dataset, indices) for indices in per_halfset]
+        folds = _crossfit_folds(experiment_dataset, crossfit_folds)
+        per_fold = [np.intersect1d(np.concatenate(fold), crossfit_images) for fold in folds]
+        if min(indices.size for indices in per_fold) == 0:
+            raise ValueError(
+                f"cross-fitting needs images of {'both half-sets' if len(folds) == 2 else 'every fold'} "
+                "to fit the latent covariance"
+            )
+        covariance_datasets = [_dataset_of_images(experiment_dataset, indices) for indices in per_fold]
     halfset_datasets = _materialize_halfsets(experiment_dataset) if fit_datasets is None else list(fit_datasets)
     if volume_mask is None:
         volume_mask = np.ones(experiment_dataset.volume_shape)
@@ -2282,24 +2432,35 @@ def EM(
             contrast_mean=contrast_mean,
             contrast_variance=contrast_variance,
         )
-        # Loadings fitted without each half-set: the same EM on the other half-set alone.
-        loadings_without_halfset = []
-        for left_out in range(2):
-            logger.info("cross-fit: fitting the loadings without half-set %d", left_out)
-            loadings_without_halfset.append(
+        # Loadings fitted without each fold: the same EM on the other images alone. With two folds
+        # these are the two half-sets.
+        halfset_images = [
+            np.asarray(experiment_dataset.halfset_local_image_indices(k), dtype=np.int64) for k in range(2)
+        ]
+        loadings_without_fold = []
+        for left_out, fold in enumerate(folds):
+            logger.info("cross-fit: fitting the loadings without fold %d of %d", left_out, len(folds))
+            if len(folds) == 2:
+                other_images = [halfset_datasets[1 - left_out]]
+            else:
+                other_images = [
+                    _dataset_of_images(experiment_dataset, np.setdiff1d(halfset_images[k], fold[k])) for k in range(2)
+                ]
+            loadings_without_fold.append(
                 EM(
                     experiment_dataset,
                     mean_estimate_raw,
                     W_initial,
                     W_prior,
-                    fit_datasets=[halfset_datasets[1 - left_out]],
+                    fit_datasets=other_images,
                     **fit_arguments,
                 )[2]
             )
-        # Latent covariance and contrast prior: half-set k of the chosen images under the loadings
-        # fitted without half-set k.
+            del other_images
+        # Latent covariance and contrast prior: fold k of the chosen images under the loadings
+        # fitted without fold k.
         W, crossfit_loadings, crossfit_info = _crossfit_latent_model(
-            list(zip(covariance_datasets, loadings_without_halfset)),
+            list(zip(covariance_datasets, loadings_without_fold)),
             mean_for_slicing,
             W,
             volume_shape,
@@ -2307,39 +2468,72 @@ def EM(
             disc_type_mean=disc_type_mean,
             disc_type=disc_type,
             pc_mask_assignment=pc_mask_assignment,
+            learn_noise_scale=crossfit_noise_scale,
             **contrast_kwargs,
         )
         if crossfit_info["contrast_variance"] is not None:
             contrast_kwargs.update(contrast_mean=1.0, contrast_variance=crossfit_info["contrast_variance"])
         # Posterior of every image under that model, again with the loadings fitted without
-        # its half-set, in the coordinates of the returned loadings. The loadings are taken as
+        # its fold, in the coordinates of the returned loadings. The loadings are taken as
         # known here: they do not depend on the image, so averaging over their posterior adds no
         # first-order term (docs/math/ppca_crossfit.md).
-        parts = [
-            _latent_posteriors(
-                dataset,
-                mean_for_slicing,
-                loadings,
-                batch_size,
-                disc_type_mean=disc_type_mean,
-                disc_type=disc_type,
-                loading_cov_shell=None,
-                **contrast_kwargs,
+        em_order = np.concatenate(halfset_images)
+        row_of_image = np.full(int(em_order.max()) + 1, -1, dtype=np.int64)
+        row_of_image[em_order] = np.arange(em_order.size)
+        fold_of_image = np.full(row_of_image.size, -1, dtype=np.int32)
+        parts, rows = [], []
+        for k, (fold, loadings) in enumerate(zip(folds, crossfit_loadings)):
+            if len(folds) == 2:
+                fold_images, dataset = halfset_images[k], halfset_datasets[k]
+            else:
+                fold_images = np.sort(np.concatenate(fold))
+                dataset = _dataset_of_images(experiment_dataset, fold_images)
+            parts.append(
+                _latent_posteriors(
+                    dataset,
+                    mean_for_slicing,
+                    loadings,
+                    batch_size,
+                    disc_type_mean=disc_type_mean,
+                    disc_type=disc_type,
+                    loading_cov_shell=None,
+                    noise_scale=crossfit_info["noise_scale"],
+                    **contrast_kwargs,
+                )
             )
-            for dataset, loadings in zip(halfset_datasets, crossfit_loadings)
-        ]
-        expected_zs = np.concatenate([part.mean for part in parts], axis=0)
-        second_moment_zs = np.concatenate([part.second_moment for part in parts], axis=0)
+            if parts[-1].mean.shape[0] != fold_images.size:
+                raise ValueError(
+                    f"cross-fit fold {k}: {parts[-1].mean.shape[0]} posteriors for {fold_images.size} images"
+                )
+            rows.append(row_of_image[fold_images])
+            fold_of_image[fold_images] = k
+            del dataset
+        rows = np.concatenate(rows)
+
+        def in_em_order(name, dtype=None):
+            # Row j of the EM's per-image outputs is image j of the half-sets, one after the other.
+            values = np.concatenate([np.asarray(getattr(part, name), dtype=dtype) for part in parts], axis=0)
+            ordered = np.empty_like(values)
+            ordered[rows] = values
+            return ordered
+
+        expected_zs = in_em_order("mean")
+        second_moment_zs = in_em_order("second_moment")
+        crossfit_info.update(n_folds=len(folds), fold_of_image=fold_of_image)
+        crossfit_fold_of_row = fold_of_image[em_order]
         posterior_info = {
-            "mean_c": np.concatenate([np.asarray(part.mean_c, dtype=np.float32) for part in parts]),
-            "likelihood_mean": np.concatenate([part.likelihood_mean for part in parts], axis=0),
-            "likelihood_precision": np.concatenate([part.likelihood_precision for part in parts], axis=0),
+            "mean_c": in_em_order("mean_c", np.float32),
+            "likelihood_mean": in_em_order("likelihood_mean"),
+            # The likelihood term is reported for the noise of the image alone: the noise scale
+            # stands for what the components leave out, part of which is a displacement of each
+            # state and not an error of its images (docs/math/ppca_crossfit.md).
+            "likelihood_precision": in_em_order("likelihood_precision") * crossfit_info["noise_scale"],
             "crossfit": crossfit_info,
         }
         logger.info(
             "cross-fit: latent covariance from %d images in %d EM steps, eigenvalue sum %.3e (fit) -> %.3e; "
-            "smallest cosine between the spans of the loadings without a half-set and of all images %.3f; "
-            "contrast prior std %s; mean contrast %.4f",
+            "smallest cosine between the spans of the loadings without a fold and of all images %.3f; "
+            "contrast prior std %s; mean contrast %.4f; noise scale of the latent statistic %.3f",
             crossfit_info["n_images"],
             crossfit_info["n_iterations"],
             float(np.sum(crossfit_info["s_fit"])),
@@ -2347,6 +2541,7 @@ def EM(
             float(np.min(crossfit_info["subspace_cosines"])),
             "-" if crossfit_info["contrast_variance"] is None else f"{crossfit_info['contrast_variance'] ** 0.5:.4f}",
             float(np.mean(posterior_info["mean_c"])),
+            crossfit_info["noise_scale"],
         )
 
     # W stays in its natural half-Fourier (half_vol, q) shape. For U/S we
@@ -2372,6 +2567,35 @@ def EM(
         posterior_info["likelihood_mean"], posterior_info["likelihood_precision"] = _rotate_posteriors_to_basis(
             posterior_info["likelihood_mean"], posterior_info["likelihood_precision"], Vt
         )
+    if posterior_info is not None and posterior_info.get("crossfit") is not None:
+        # The same maps for the returned coordinates: with W = (U R) diag(sqrt(s_refit)) the returned
+        # basis is (U R) T and the saved coordinates y of a fold are T^T times those in its own basis.
+        crossfit_info = posterior_info["crossfit"]
+        T = (
+            np.sqrt(crossfit_info["s_refit"])[:, None]
+            * np.asarray(Vt, dtype=np.float64).T
+            / np.sqrt(np.maximum(np.asarray(S_squared, dtype=np.float64), 1e-30))[None, :]
+        )
+        to_stored = np.einsum("ba,fbc,cd->fad", T, crossfit_info.pop("to_joint_coordinates"), T)
+        crossfit_info["fold_to_stored_coordinates"] = to_stored
+        # The posterior of an image is that of its volume under the loadings fitted without its fold,
+        # a volume in their span. What is returned is the posterior of the coordinates of that volume
+        # along the returned basis: a linear map of a Gaussian (docs/math/ppca_crossfit.md).
+        root_S = np.sqrt(np.maximum(np.asarray(S_squared, dtype=np.float64), 1e-30))
+        # Returned coordinates are those of the basis divided by sqrt(S).
+        maps = to_stored * root_S[None, None, :] / root_S[None, :, None]
+        expected_zs, second_moment_zs = _map_posteriors(expected_zs, second_moment_zs, maps[crossfit_fold_of_row])
+        inverse_maps = np.linalg.inv(maps)[crossfit_fold_of_row]
+        posterior_info["likelihood_mean"] = np.einsum(
+            "nab,nb->na", maps[crossfit_fold_of_row], np.asarray(posterior_info["likelihood_mean"], dtype=np.float64)
+        ).astype(np.float32)
+        # A precision P of coordinates y becomes M^-T P M^-1 for the coordinates M y.
+        posterior_info["likelihood_precision"] = np.einsum(
+            "nba,nbc,ncd->nad",
+            inverse_maps,
+            np.asarray(posterior_info["likelihood_precision"], dtype=np.float64),
+            inverse_maps,
+        ).astype(np.float32)
     q_out = U_real.shape[0]
     U_half_F = ftu.get_dft3_real(jnp.array(U_real))  # (q, *half_vs)
     U = U_half_F.reshape(q_out, -1).T  # (half_vol, q)

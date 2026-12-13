@@ -510,6 +510,30 @@ def add_args(parser: argparse.ArgumentParser):
         ),
     )
     adv.add_argument(
+        "--ppca-crossfit-folds",
+        dest="ppca_crossfit_folds",
+        type=int,
+        default=2,
+        help=(
+            "With --ppca-crossfit: number of folds. 2 (default) uses the two half-sets, so an image "
+            "is scored with components fitted on the other half of the data. K > 2 splits the "
+            "particles into K folds and scores each with components fitted on the other K - 1: "
+            "closer to the components of the full data, for K extra EM runs."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-crossfit-noise-scale",
+        dest="ppca_crossfit_noise_scale",
+        action="store_true",
+        help=(
+            "With --ppca-crossfit: also estimate one noise scale for the latent variables. Variance "
+            "that the components leave out (heterogeneity beyond them, interpolation error) acts "
+            "as extra noise on each image's latent coordinates; without this option it is "
+            "attributed to the eigenvalues, which come out too large, and the embedding is "
+            "regularised too little."
+        ),
+    )
+    adv.add_argument(
         "--ppca-loading-uncertainty",
         dest="ppca_loading_uncertainty",
         action="store_true",
@@ -1278,6 +1302,14 @@ def _run_ppca_refinement(
     n_crossfit_covariance_images = int(getattr(args, "ppca_crossfit_covariance_images", 0))
     if n_crossfit_covariance_images != 0 and not crossfit:
         raise ValueError("--ppca-crossfit-covariance-images needs --ppca-crossfit")
+    n_crossfit_folds = int(getattr(args, "ppca_crossfit_folds", 2))
+    if n_crossfit_folds < 2:
+        raise ValueError(f"--ppca-crossfit-folds must be at least 2, got {n_crossfit_folds}")
+    if n_crossfit_folds != 2 and not crossfit:
+        raise ValueError("--ppca-crossfit-folds needs --ppca-crossfit")
+    crossfit_noise_scale = bool(getattr(args, "ppca_crossfit_noise_scale", False))
+    if crossfit_noise_scale and not crossfit:
+        raise ValueError("--ppca-crossfit-noise-scale needs --ppca-crossfit")
     if tilt_series and bool(getattr(args, "ppca_embed_use_em_contrasts", False)):
         # The EM posteriors are stored per image; the pipeline embedding is per particle.
         raise ValueError("--ppca-embed-use-em-contrasts does not support --tilt-series")
@@ -1406,6 +1438,8 @@ def _run_ppca_refinement(
             crossfit_images=(
                 _select_ppca_crossfit_images(fit_dataset, n_crossfit_covariance_images) if crossfit else None
             ),
+            crossfit_folds=n_crossfit_folds,
+            crossfit_noise_scale=crossfit_noise_scale,
         )
 
     if target_size < source_size:

@@ -1233,15 +1233,20 @@ def test_orthonormal_basis_aligned_with_removes_scale_and_mixing_of_the_loadings
     # Same span, other scale and mixing of the components: the basis found is U itself.
     mixing = rng.normal(size=(q, q)) + 3.0 * np.eye(q)
     W_mixed = half_fourier(np.einsum("kxyz,kj->jxyz", U_real, mixing))
-    to_basis, cosines = ppca_impl._orthonormal_basis_aligned_with(W_mixed, U_real, volume_shape)
+    to_basis, cosines, overlap = ppca_impl._orthonormal_basis_aligned_with(W_mixed, U_real, volume_shape)
     np.testing.assert_allclose(real_space(W_mixed @ to_basis), U, atol=1e-5 * np.abs(U).max())
     np.testing.assert_allclose(cosines, 1.0, atol=1e-5)
+    np.testing.assert_allclose(overlap, np.eye(q), atol=1e-5)
 
     # Another span: orthonormal, in that span, and no other orthonormal basis of it is nearer to U.
     W_other = half_fourier(volumes + 0.5 * rng.normal(size=volumes.shape))
-    to_basis, cosines = ppca_impl._orthonormal_basis_aligned_with(W_other, U_real, volume_shape)
+    to_basis, cosines, overlap = ppca_impl._orthonormal_basis_aligned_with(W_other, U_real, volume_shape)
     basis = real_space(W_other @ to_basis)
     np.testing.assert_allclose(64 * basis @ basis.T, np.eye(q), atol=1e-5)
+    # overlap[j, m] = <basis j, U m>: symmetric for the nearest basis, with the cosines as eigenvalues.
+    np.testing.assert_allclose(overlap, 64 * basis @ U.T, atol=1e-5)
+    np.testing.assert_allclose(overlap, overlap.T, atol=1e-5)
+    np.testing.assert_allclose(np.sort(np.linalg.eigvalsh(0.5 * (overlap + overlap.T))), np.sort(cosines), atol=1e-5)
     assert np.all(cosines < 0.999) and np.all(cosines > 0.3)
     distance = np.linalg.norm(basis - U)
     for _ in range(20):
@@ -1251,7 +1256,7 @@ def test_orthonormal_basis_aligned_with_removes_scale_and_mixing_of_the_loadings
     # Mask groups: the components of a group stay in the span of that group's loadings.
     assignment = np.array([0, 1, 1])
     U_groups, _, _ = ppca_impl._orthonormalize_W_to_basis_multimask(half_fourier(volumes), volume_shape, assignment)
-    to_basis, _ = ppca_impl._orthonormal_basis_aligned_with(W_other, U_groups, volume_shape, assignment)
+    to_basis, _, _ = ppca_impl._orthonormal_basis_aligned_with(W_other, U_groups, volume_shape, assignment)
     assert to_basis[0, 1] == 0.0 and to_basis[0, 2] == 0.0 and to_basis[1, 0] == 0.0 and to_basis[2, 0] == 0.0
 
 
@@ -1288,16 +1293,24 @@ def _crossfit_em_fixture(monkeypatch, n_images=10):
     W_step = half_fourier(W_real)
     # Loadings without half-set k: another span and another scale than the joint ones.
     W_without = [half_fourier((k + 2.0) * (W_real + 0.3 * rng.normal(size=W_real.shape))) for k in range(2)]
+    W_fold_shift = rng.normal(size=W_real.shape)
+    seen["W_without_fold"] = {}
 
     def fake_em_step_half(halfset_datasets, *_args, **_kwargs):
         seen["steps"].append([ds.indices for ds in halfset_datasets])
         fitted = W_step
+        n_fitted = sum(ds.indices.size for ds in halfset_datasets)
         if len(halfset_datasets) == 1:
             # A fit on one half-set alone: the loadings without the other half-set.
             left_out = 1 - [np.array_equal(halfset_datasets[0].indices, indices) for indices in halfset_indices].index(
                 True
             )
             fitted = W_without[left_out]
+        elif n_fitted < n_images:
+            # A fit without one of several folds: loadings that depend on the images left out.
+            left_out = np.setdiff1d(np.arange(n_images), np.concatenate([ds.indices for ds in halfset_datasets]))
+            fitted = half_fourier(W_real + 0.01 * (1 + left_out.min()) * W_fold_shift)
+            seen["W_without_fold"][tuple(left_out.tolist())] = fitted
         n_fit = sum(ds.indices.size for ds in halfset_datasets)
         return (
             fitted,
@@ -1320,7 +1333,7 @@ def _crossfit_em_fixture(monkeypatch, n_images=10):
         return ppca_impl.LatentPosteriors(
             mean=np.tile(np.array([[-1.0, 0.5]], dtype=np.float32), (n, 1)),
             second_moment=np.tile(2.0 * np.eye(q, dtype=np.float32), (n, 1, 1)),
-            mean_c=np.full(n, 0.75, dtype=np.float32),
+            mean_c=np.full(n, 0.75, dtype=np.float32) + 0.01 * seen.get("contrast_slope", 0.0) * dataset.indices,
             likelihood_mean=np.tile(np.array([[4.0, -2.0]]), (n, 1)),
             likelihood_precision=np.tile(np.diag([5.0, 7.0]), (n, 1, 1)),
         )
@@ -1335,7 +1348,13 @@ def _crossfit_em_fixture(monkeypatch, n_images=10):
         seen["n_statistics"] = stats["H"].shape[0]
         seen["B_init"] = np.asarray(B_init)
         seen["fit_kwargs"] = kwargs
-        return ppca_impl.LatentCovarianceFit(B=B_crossfit, n_iterations=7, contrast_variance=0.04, log_likelihood=-1.0)
+        return ppca_impl.LatentCovarianceFit(
+            B=B_crossfit,
+            n_iterations=7,
+            contrast_variance=0.04,
+            log_likelihood=-1.0,
+            noise_scale=2.5 if kwargs["learn_noise_scale"] else 1.0,
+        )
 
     monkeypatch.setattr(ppca_impl, "EM_step_half", fake_em_step_half)
     monkeypatch.setattr(ppca_impl, "_latent_posteriors", fake_posteriors)
@@ -1416,20 +1435,298 @@ def test_em_crossfit_uses_for_each_image_the_loadings_fitted_without_its_half_se
     assert posterior_info["crossfit"]["n_iterations"] == 7 and posterior_info["crossfit"]["n_images"] == 3
     assert posterior_info["crossfit"]["contrast_variance"] is None
     np.testing.assert_allclose(posterior_info["mean_c"], 0.75)
+    assert posterior_info["crossfit"]["n_folds"] == 2
+    np.testing.assert_array_equal(posterior_info["crossfit"]["fold_of_image"], np.arange(10) % 2)
 
-    # Returned per-image arrays are in the coordinates of (U, S): U diag(sqrt(S)) z' = W z.
-    scaled_basis = U_out * np.sqrt(np.asarray(S))[None, :]
+    # fold_to_stored_coordinates[k] turns the saved coordinates of a volume of fold k (in the basis of
+    # the loadings without fold k) into those of its projection on the returned basis.
+    # W = U diag(sqrt(S)) Vt, and the saved coordinates of loading coordinates z are diag(sqrt(S)) Vt z.
+    root_S = np.sqrt(np.asarray(S, dtype=np.float64))
+    Vt_out = 64 * real_space(U_out) @ real_space(W_out).T / root_S[:, None]
+    saved_coordinates = np.array([0.3, -1.2])
+    for k in range(2):
+        fold_basis = real_space(seen["posteriors"][k]["loadings"]).T @ Vt_out.T / root_S[None, :]
+        np.testing.assert_allclose(64 * fold_basis.T @ fold_basis, np.eye(2), atol=1e-3)
+        np.testing.assert_allclose(
+            posterior_info["crossfit"]["fold_to_stored_coordinates"][k] @ saved_coordinates,
+            64 * real_space(U_out) @ (fold_basis @ saved_coordinates),
+            atol=1e-3,
+        )
+
+    # Returned per-image arrays are in the coordinates of (U, S), for the projection on U of the
+    # volume that the loadings without the image's fold give: U diag(sqrt(S)) z' = U U^T W_fold z.
     assert expected_zs.shape == (10, 2) and second_moment_zs.shape == (10, 2, 2)
-    tolerance = 1e-3 * np.abs(W_out).max()
-    np.testing.assert_allclose(scaled_basis @ expected_zs[0], W_out @ np.array([-1.0, 0.5]), atol=tolerance)
+    stored_basis = real_space(U_out)
+
+    def stored_coordinates(fold, z):
+        return 64 * stored_basis @ (real_space(seen["posteriors"][fold]["loadings"]).T @ np.array(z))
+
+    tolerance = 1e-3 * np.abs(stored_coordinates(0, [-1.0, 0.5])).max()
+    np.testing.assert_allclose(root_S * expected_zs[0], stored_coordinates(0, [-1.0, 0.5]), atol=tolerance)
     np.testing.assert_allclose(
-        scaled_basis @ posterior_info["likelihood_mean"][-1], W_out @ np.array([4.0, -2.0]), atol=4 * tolerance
+        root_S * posterior_info["likelihood_mean"][-1], stored_coordinates(1, [4.0, -2.0]), atol=4 * tolerance
     )
+    # ... which is not the volume itself: the two spans differ.
+    assert (
+        np.abs(root_S * expected_zs[0] - 64 * stored_basis @ (real_space(W_out).T @ [-1.0, 0.5])).max() > 10 * tolerance
+    )
+    # The second moment follows the same linear map as the mean (2 I in the loading coordinates).
+    for row, fold in ((0, 0), (9, 1)):
+        to_stored = posterior_info["crossfit"]["fold_to_stored_coordinates"][fold] * root_S[None, :]
+        np.testing.assert_allclose(
+            root_S[:, None] * second_moment_zs[row] * root_S[None, :],
+            2.0 * to_stored @ Vt_out @ Vt_out.T @ to_stored.T,
+            rtol=1e-3,
+            atol=1e-3 * np.max(root_S) ** 2,
+        )
     # A precision P of z gives the quadratic form z^T P z, which the change of coordinates keeps.
     z_new = expected_zs[0].astype(np.float64)
     np.testing.assert_allclose(
         z_new @ posterior_info["likelihood_precision"][0] @ z_new, 5.0 * 1.0 + 7.0 * 0.25, rtol=1e-3
     )
+
+
+def test_em_crossfit_with_more_folds_scores_each_image_without_its_fold(monkeypatch):
+    n_images = 12
+    ppca_impl, dataset, W_initial, _W_step, _B, seen = _crossfit_em_fixture(monkeypatch, n_images=n_images)
+    seen["contrast_slope"] = 1.0
+
+    *_, posterior_info = ppca_impl.EM(
+        dataset,
+        np.zeros(64, dtype=np.complex64),
+        W_initial,
+        np.ones((64, 2), dtype=np.float32),
+        EM_iter=2,
+        return_posterior_info=True,
+        crossfit_images=np.arange(n_images),
+        crossfit_folds=3,
+    )
+
+    def real_space(loadings):
+        volumes = ppca_impl.ftu.get_idft3_real(jnp.asarray(np.asarray(loadings).T.reshape(2, 4, 4, 3)), (4, 4, 4))
+        return np.asarray(volumes, dtype=np.float64).reshape(2, -1)
+
+    # Three folds, each with a third of both half-sets (even and odd images).
+    assert posterior_info["crossfit"]["n_folds"] == 3
+    fold_of_image = posterior_info["crossfit"]["fold_of_image"]
+    folds = [np.where(fold_of_image == k)[0] for k in range(3)]
+    for fold in folds:
+        assert fold.size == 4 and np.sum(fold % 2) == 2
+
+    # After the fit on every image, one fit per fold on the other images, kept as two half-sets.
+    assert [len(step) for step in seen["steps"]] == [2] * 8
+    for k, fold in enumerate(folds):
+        for step in seen["steps"][2 + 2 * k : 4 + 2 * k]:
+            assert np.all(step[0] % 2 == 0) and np.all(step[1] % 2 == 1)
+            np.testing.assert_array_equal(np.sort(np.concatenate(step)), np.setdiff1d(np.arange(n_images), fold))
+
+    # The statistics and the posteriors of a fold use the span of the loadings fitted without it.
+    for k, fold in enumerate(folds):
+        without = real_space(seen["W_without_fold"][tuple(fold.tolist())])
+        for call in (seen["statistics"][k], seen["posteriors"][k]):
+            np.testing.assert_array_equal(call["images"], fold)
+            basis = real_space(call["loadings"])
+            np.testing.assert_allclose(
+                np.linalg.lstsq(without.T, basis.T, rcond=None)[0].T @ without, basis, atol=1e-4 * np.abs(basis).max()
+            )
+
+    # The per-image outputs are in the order of the EM: one half-set after the other.
+    em_order = np.concatenate([np.arange(0, n_images, 2), np.arange(1, n_images, 2)])
+    np.testing.assert_allclose(posterior_info["mean_c"], 0.75 + 0.01 * em_order, rtol=1e-6)
+    assert posterior_info["crossfit"]["fold_to_stored_coordinates"].shape == (3, 2, 2)
+
+
+def test_em_crossfit_refuses_fewer_than_two_folds_or_more_folds_than_particles(monkeypatch):
+    ppca_impl, dataset, W_initial, _W_step, _B, _seen = _crossfit_em_fixture(monkeypatch)
+    for n_folds, message in ((1, "at least two folds"), (6, "fewer than the 6 cross-fit folds")):
+        with pytest.raises(ValueError, match=message):
+            ppca_impl.EM(
+                dataset,
+                np.zeros(64, dtype=np.complex64),
+                W_initial,
+                np.ones((64, 2), dtype=np.float32),
+                EM_iter=1,
+                crossfit_images=np.arange(10),
+                crossfit_folds=n_folds,
+            )
+
+
+def test_crossfit_folds_keep_the_tilt_images_of_a_particle_together():
+    from recovar.ppca import ppca as ppca_impl
+
+    # Six particles of two tilt images each; particles 0, 2, 4 are half-set 0.
+    particles = [np.array([2 * p, 2 * p + 1]) for p in range(6)]
+    halfset_particles = [np.array([0, 2, 4]), np.array([1, 3, 5])]
+    dataset = SimpleNamespace(
+        tilt_series_flag=True,
+        tilt_particles=particles,
+        halfset_local_group_indices=lambda k: halfset_particles[k],
+        halfset_local_image_indices=lambda k: np.concatenate([particles[p] for p in halfset_particles[k]]),
+    )
+    folds = ppca_impl._crossfit_folds(dataset, 3)
+    assert len(folds) == 3
+    for fold in folds:
+        for k in range(2):
+            assert fold[k].size == 2 and fold[k][0] % 2 == 0 and fold[k][1] == fold[k][0] + 1
+            assert fold[k][0] // 2 in halfset_particles[k]
+    np.testing.assert_array_equal(np.sort(np.concatenate([np.concatenate(fold) for fold in folds])), np.arange(12))
+    two = ppca_impl._crossfit_folds(dataset, 2)
+    np.testing.assert_array_equal(two[0][0], dataset.halfset_local_image_indices(0))
+    np.testing.assert_array_equal(two[1][1], dataset.halfset_local_image_indices(1))
+    assert two[0][1].size == 0 and two[1][0].size == 0
+
+
+def test_em_crossfit_passes_the_learned_noise_scale_to_the_posteriors(monkeypatch):
+    ppca_impl, dataset, W_initial, _W_step, _B, seen = _crossfit_em_fixture(monkeypatch)
+    precision_without_scale = None
+    for learn, expected in ((False, 1.0), (True, 2.5)):
+        seen["posteriors"].clear()
+        *_, posterior_info = ppca_impl.EM(
+            dataset,
+            np.zeros(64, dtype=np.complex64),
+            W_initial,
+            np.ones((64, 2), dtype=np.float32),
+            EM_iter=1,
+            return_posterior_info=True,
+            crossfit_images=np.arange(10),
+            crossfit_noise_scale=learn,
+        )
+        assert seen["fit_kwargs"]["learn_noise_scale"] is learn
+        assert posterior_info["crossfit"]["noise_scale"] == expected
+        if not learn:
+            precision_without_scale = posterior_info["likelihood_precision"][0].astype(np.float64)
+        assert [call["kwargs"]["noise_scale"] for call in seen["posteriors"]] == [expected, expected]
+        # The likelihood precision returned is that of the image noise alone: the posteriors' one
+        # (diag(5, 7) from the stub, computed with the noise times the scale) times the scale.
+        np.testing.assert_allclose(
+            np.linalg.eigvalsh(posterior_info["likelihood_precision"][0].astype(np.float64)),
+            np.sort(np.linalg.eigvalsh(precision_without_scale)) * expected,
+            rtol=1e-4,
+        )
+
+
+def _statistics_with_scaled_noise(n_images, q, noise_scale, contrast_std, seed):
+    """Latent statistics of ``y = c A (mu + U z) + sqrt(noise_scale) * noise`` for 8-pixel images."""
+    rng = np.random.default_rng(seed)
+    rotation = np.linalg.qr(rng.normal(size=(q, q)))[0]
+    B_true = rotation @ np.diag(4.0 ** -np.arange(q, dtype=np.float64)) @ rotation.T * 4.0
+    # Columns: the projected mean, then the projected components; another scale for every image.
+    A = rng.normal(size=(n_images, 8, q + 1)) * rng.uniform(0.5, 2.0, size=(n_images, 1, 1))
+    z = rng.normal(size=(n_images, q)) @ np.linalg.cholesky(B_true).T
+    c = 1.0 + contrast_std * rng.normal(size=n_images)
+    theta = c[:, None] * np.concatenate([np.ones((n_images, 1)), z], axis=1)
+    y = np.einsum("npk,nk->np", A, theta) + np.sqrt(noise_scale) * rng.normal(size=(n_images, 8))
+    mean_projection, components = A[:, :, 0], A[:, :, 1:]
+    stats = {
+        "H": np.einsum("npi,npj->nij", components, components),
+        "g": np.einsum("npi,np->ni", components, y),
+        "h": np.einsum("npi,np->ni", components, mean_projection),
+        "t": np.sum(mean_projection * y, axis=1),
+        "nu": np.sum(mean_projection**2, axis=1),
+        "y_norm_sq": np.sum(y**2, axis=1),
+    }
+    return stats, B_true
+
+
+@pytest.mark.parametrize("contrast_std", [0.0, 0.2])
+def test_fit_latent_covariance_estimates_the_noise_scale_of_the_statistic(contrast_std):
+    from recovar.ppca import ppca as ppca_impl
+    from recovar.ppca.contrast_posterior import make_contrast_quadrature
+
+    q, noise_scale = 3, 3.0
+    stats, B_true = _statistics_with_scaled_noise(4000, q, noise_scale, contrast_std, seed=3)
+    arguments = {}
+    if contrast_std > 0:
+        nodes, weights = make_contrast_quadrature(rule="gauss_legendre", interval=(0.0, 2.0), n_nodes=24)
+        arguments = dict(
+            contrast_mode="marginalize",
+            contrast_grid=np.array(nodes),
+            contrast_weights=np.array(weights),
+            contrast_variance=0.1,
+            learn_contrast_prior=True,
+        )
+
+    fit = ppca_impl._fit_latent_covariance(stats, np.eye(q), learn_noise_scale=True, **arguments)
+    np.testing.assert_allclose(fit.noise_scale, noise_scale, rtol=0.1)
+    np.testing.assert_allclose(fit.B, B_true, atol=0.12 * np.trace(B_true))
+    if contrast_std > 0:
+        np.testing.assert_allclose(fit.contrast_variance, contrast_std**2, rtol=0.3)
+
+    # Without the scale the unexplained variance of the statistic goes to the latent covariance.
+    plain = ppca_impl._fit_latent_covariance(stats, np.eye(q), **arguments)
+    assert plain.noise_scale == 1.0
+    assert np.trace(plain.B) > 1.15 * np.trace(B_true) > 1.15 * 0.85 * np.trace(fit.B)
+
+    # Noise at the nominal scale: the estimate is one and the covariance is that of the plain fit.
+    stats_nominal, B_nominal = _statistics_with_scaled_noise(4000, q, 1.0, contrast_std, seed=4)
+    fit_nominal = ppca_impl._fit_latent_covariance(stats_nominal, np.eye(q), learn_noise_scale=True, **arguments)
+    plain_nominal = ppca_impl._fit_latent_covariance(stats_nominal, np.eye(q), **arguments)
+    np.testing.assert_allclose(fit_nominal.noise_scale, 1.0, rtol=0.1)
+    np.testing.assert_allclose(fit_nominal.B, plain_nominal.B, atol=0.05 * np.trace(B_nominal))
+
+
+@pytest.mark.parametrize("contrast_std", [0.0, 0.2])
+def test_fit_latent_covariance_noise_scale_is_at_least_one(contrast_std):
+    """Statistics with less noise than the images say: the scale stays at 1 and the fit is the plain one."""
+    from recovar.ppca import ppca as ppca_impl
+    from recovar.ppca.contrast_posterior import make_contrast_quadrature
+
+    q = 3
+    stats, _ = _statistics_with_scaled_noise(4000, q, 0.5, contrast_std, seed=5)
+    arguments = {}
+    if contrast_std > 0:
+        nodes, weights = make_contrast_quadrature(rule="gauss_legendre", interval=(0.0, 2.0), n_nodes=24)
+        arguments = dict(
+            contrast_mode="marginalize",
+            contrast_grid=np.array(nodes),
+            contrast_weights=np.array(weights),
+            contrast_variance=0.1,
+            learn_contrast_prior=True,
+        )
+
+    fit = ppca_impl._fit_latent_covariance(stats, np.eye(q), learn_noise_scale=True, **arguments)
+    plain = ppca_impl._fit_latent_covariance(stats, np.eye(q), **arguments)
+
+    assert fit.noise_scale == 1.0
+    np.testing.assert_allclose(fit.B, plain.B, rtol=1e-12)
+
+
+def test_fit_latent_covariance_noise_scale_does_not_depend_on_the_scale_of_the_components():
+    """Components 1e4 times smaller than the mean, as volumes are: the Gram matrix of the statistic
+    has a condition number near 1e9, and the estimate must be that of the well-scaled problem."""
+    from recovar.ppca import ppca as ppca_impl
+    from recovar.ppca.contrast_posterior import make_contrast_quadrature
+
+    q, noise_scale, component_scale = 3, 3.0, 1e-4
+    stats, B_true = _statistics_with_scaled_noise(4000, q, noise_scale, 0.2, seed=3)
+    scaled = dict(stats)
+    scaled["H"] = stats["H"] * component_scale**2
+    scaled["g"] = stats["g"] * component_scale
+    scaled["h"] = stats["h"] * component_scale
+    nodes, weights = make_contrast_quadrature(rule="gauss_legendre", interval=(0.0, 2.0), n_nodes=24)
+    arguments = dict(
+        contrast_mode="marginalize",
+        contrast_grid=np.array(nodes),
+        contrast_weights=np.array(weights),
+        contrast_variance=0.1,
+        learn_contrast_prior=True,
+        learn_noise_scale=True,
+    )
+
+    fit = ppca_impl._fit_latent_covariance(stats, np.eye(q), **arguments)
+    fit_scaled = ppca_impl._fit_latent_covariance(scaled, np.eye(q) / component_scale**2, **arguments)
+
+    np.testing.assert_allclose(fit_scaled.noise_scale, noise_scale, rtol=0.1)
+    np.testing.assert_allclose(fit_scaled.noise_scale, fit.noise_scale, rtol=0.02)
+    np.testing.assert_allclose(fit_scaled.B * component_scale**2, fit.B, atol=0.02 * np.trace(fit.B))
+
+
+def test_fit_latent_covariance_refuses_a_noise_scale_with_a_profiled_contrast():
+    from recovar.ppca import ppca as ppca_impl
+
+    stats, _ = _statistics_with_scaled_noise(20, 2, 1.0, 0.1, seed=0)
+    with pytest.raises(ValueError, match="profiled contrast"):
+        ppca_impl._fit_latent_covariance(stats, np.eye(2), contrast_mode="profile", learn_noise_scale=True)
 
 
 def test_em_crossfit_passes_the_learned_contrast_prior_to_the_posteriors(monkeypatch):
