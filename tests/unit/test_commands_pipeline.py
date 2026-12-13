@@ -681,6 +681,23 @@ def test_run_ppca_refinement_rejects_unsupported_tilt_series_options(monkeypatch
         _tilt_ppca_call(monkeypatch, **overrides)
 
 
+def test_peek_image_size_resolves_a_text_list_relative_to_the_list(tmp_path, monkeypatch):
+    """A text list names its stacks relative to itself; the peek must not depend on the working directory."""
+    import mrcfile
+
+    data = tmp_path / "data"
+    data.mkdir()
+    with mrcfile.new(str(data / "stack.mrcs")) as mrc:
+        mrc.set_data(np.zeros((3, 6, 6), dtype=np.float32))
+    listing = data / "particles.txt"
+    listing.write_text("stack.mrcs\n")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    assert pipeline_cmd._peek_image_size(str(listing)) == 6
+
+
 def test_peek_image_size_reads_a_stack_without_the_mrc_map_id(tmp_path):
     """Sub-tilt stacks written by Warp have an empty MAP id and machine stamp (EMPIAR-10499)."""
     import mrcfile

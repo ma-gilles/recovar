@@ -632,7 +632,10 @@ def _peek_image_size(particles_file: str, datadir: str = "", strip_prefix=None) 
         if first:
             import mrcfile
 
-            with mrcfile.open(first, mode="r", header_only=True) as mrc:
+            # A relative entry is relative to the list, as in MultiMRCLoader.from_txt.
+            if not os.path.isabs(first):
+                first = os.path.join(os.path.dirname(particles_file), first)
+            with mrcfile.open(first, mode="r", header_only=True, permissive=True) as mrc:
                 return int(mrc.header.ny)
 
     # Generic fallback — expensive for .star (opens all MRC headers)
