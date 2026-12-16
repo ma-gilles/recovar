@@ -534,6 +534,19 @@ def add_args(parser: argparse.ArgumentParser):
         ),
     )
     adv.add_argument(
+        "--ppca-pc-prior",
+        dest="ppca_pc_prior",
+        choices=("shared", "ml"),
+        default="shared",
+        help=(
+            "Prior variance of the PPCA loadings. 'shared' (default): one variance per Fourier shell for "
+            "all components, from the data variance. 'ml': one variance per component and shell, "
+            "re-estimated by type-II maximum likelihood during the EM (Bayesian PCA with relevance "
+            "determination per shell), which shrinks the noise of weak components. Needs "
+            "--ppca-loading-uncertainty."
+        ),
+    )
+    adv.add_argument(
         "--ppca-loading-uncertainty",
         dest="ppca_loading_uncertainty",
         action="store_true",
@@ -1435,6 +1448,7 @@ def _run_ppca_refinement(
             pc_mask_assignment=ppca_pc_mask_assignment,
             update_noise=ppca_update_noise,
             loading_uncertainty=bool(getattr(args, "ppca_loading_uncertainty", False)),
+            pc_prior=str(getattr(args, "ppca_pc_prior", "shared")),
             crossfit_images=(
                 _select_ppca_crossfit_images(fit_dataset, n_crossfit_covariance_images) if crossfit else None
             ),
@@ -2098,6 +2112,7 @@ def standard_recovar_pipeline(args):
                 "ppca_refitb_kappa": float(getattr(args, "ppca_refitb_kappa", 0.0)),
                 "ppca_effective_zdim": int(getattr(args, "ppca_effective_zdim", 0)),
                 "ppca_crossfit": ppca_result["crossfit"],
+                "ppca_pc_prior": str(getattr(args, "ppca_pc_prior", "shared")),
                 "embedding_source": ppca_result["embedding_source"],
             }
         else:

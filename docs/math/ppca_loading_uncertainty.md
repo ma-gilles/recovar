@@ -162,3 +162,34 @@ near the spread of the true contrasts.
   prior's, so the bound favours the empty model. The prior of the pipeline
   (`estimate_hybrid_shell_prior_from_data`) stays in place, and `trace_Cz`
   reports the remaining mismatch.
+
+## One prior variance per component and shell (`--ppca-pc-prior ml`)
+
+Implementing functions: `_per_component_shell_prior` (update), `_component_shell_statistics`
+(diagnostics), option `pc_prior` of `recovar.ppca.ppca.EM`.
+
+The model above gives every component the same prior, $W_k(\xi) \sim N(0, \tau^2(|\xi|))$, with
+$\tau^2$ the total shell variance of the data divided by $q$. The components carry very different
+variances: a weak component gets a prior far wider than its signal, so its noise is not shrunk
+(the half-set fits of the cross-fit agree on only the first several directions on real data). The
+option gives each component its own shell variance, $W_k(\xi) \sim N(0, \tau_k^2(|\xi|))$, and
+estimates it by type-II maximum likelihood. Under the factorised posterior $q(W)$ the EM update of
+$\tau^2_k$ maximises $E_{q(W)} \log p(W \mid \tau^2)$:
+
+$$
+\tau_k^2(s) = \frac{1}{|S_s|} \sum_{\xi \in S_s} \Big( |\bar W_k(\xi)|^2 + \operatorname{Cov}\big(W(\xi)\big)_{kk} \Big),
+$$
+
+with $S_s$ the Fourier voxels of shell $s$ and $\operatorname{Cov}$ the shell-averaged posterior
+covariance above. This is variational Bayesian PCA with automatic relevance determination (Bishop
+1999), with one relevance parameter per component and shell: where a component has no signal its
+variance decreases towards zero and its loading with it. The update starts after a few EM
+iterations (`pc_prior_start`), when the loadings have left their random start, and every variance
+is kept above $10^{-6}$ times the shared prior of its shell so that the M-step stays well
+conditioned. The prior is no longer invariant under rotations of the components; the likelihood
+still is, so the rotation is set where the data say little, in favour of concentrating the signal
+of a shell in few components.
+
+Diagnostics stored with the cross-fit summary: `component_fsc`, the Fourier shell correlation of
+each component between the two fits without a half-set (in the coordinates of the joint loadings),
+`component_power` and `component_fold_power`, and the final `pc_prior_shells`.
