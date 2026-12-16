@@ -181,7 +181,10 @@ $$
 $$
 
 with $S_s$ the Fourier voxels of shell $s$ and $\operatorname{Cov}$ the shell-averaged posterior
-covariance above. This is variational Bayesian PCA with automatic relevance determination (Bishop
+covariance above. A component restricted to a real-space support that fills a fraction $f_k$ of the
+box has about $f_k |S_s|$ free coefficients in shell $s$ and, drawn from its prior, $E|W_k(\xi)|^2 =
+f_k \tau_k^2$ (the same factor as in its posterior covariance above), so the update divides the right
+side by $f_k$; a shell without data then keeps its variance. This is variational Bayesian PCA with automatic relevance determination (Bishop
 1999), with one relevance parameter per component and shell: where a component has no signal its
 variance decreases towards zero and its loading with it. The update starts after a few EM
 iterations (`pc_prior_start`), when the loadings have left their random start, and every variance

@@ -863,7 +863,10 @@ def test_per_component_shell_prior_is_the_posterior_second_moment_of_each_compon
     floor = np.zeros(n_shells)
     floor[3] = 7.0
 
-    prior, tau2 = ppca_impl._per_component_shell_prior(jnp.asarray(W), jnp.asarray(cov), volume_shape, floor)
+    fraction = np.array([1.0, 0.25])
+    prior, tau2 = ppca_impl._per_component_shell_prior(
+        jnp.asarray(W), jnp.asarray(cov), volume_shape, floor, fraction
+    )
 
     shell = _half_volume_shells(ppca_impl, volume_shape, n_shells)
     expected = np.zeros((q, n_shells))
@@ -871,10 +874,19 @@ def test_per_component_shell_prior_is_the_posterior_second_moment_of_each_compon
         if np.any(shell == s):
             expected[:, s] = np.mean(np.abs(W[shell == s]) ** 2, axis=0)
     expected += np.array([0.5, 0.25])[:, None]
-    expected = np.maximum(expected, floor[None, :])
+    expected = np.maximum(expected / fraction[:, None], floor[None, :])
     np.testing.assert_allclose(tau2, expected, rtol=1e-5)
     # Each component's variance differs: the weak component gets the smaller one.
     assert np.all(tau2[1, :3] < tau2[0, :3])
+    # Fixed point: where the data say nothing the posterior is the prior restricted to the support
+    # (mean zero, covariance f tau2), and the update keeps tau2.
+    tau2_before = np.array([3.0, 5.0])
+    prior_cov = np.zeros((n_shells, q, q), dtype=np.float32)
+    prior_cov[:, 0, 0], prior_cov[:, 1, 1] = fraction * tau2_before
+    _, tau2_after = ppca_impl._per_component_shell_prior(
+        jnp.zeros((48, q), dtype=jnp.complex64), jnp.asarray(prior_cov), volume_shape, np.zeros(n_shells), fraction
+    )
+    np.testing.assert_allclose(tau2_after, np.tile(tau2_before[:, None], (1, n_shells)), rtol=1e-6)
     # The full-volume prior holds each voxel's shell value, for every component.
     full_shell = np.clip(
         np.round(np.asarray(ppca_impl.ftu.get_grid_of_radial_distances(volume_shape)).reshape(-1)).astype(int),
@@ -904,6 +916,9 @@ def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fit
 
     monkeypatch.setattr(ppca_impl, "EM_step_half", em_step_with_loading_covariance)
     initial_prior = np.ones((64, 2), dtype=np.float32)
+    # A support of 16 of the 64 voxels: f = 1/4 for both components.
+    volume_mask = np.zeros((4, 4, 4), dtype=np.float32)
+    volume_mask[1:3, 1:3, :] = 1.0
     *_, posterior_info = ppca_impl.EM(
         dataset,
         np.zeros(64, dtype=np.complex64),
@@ -915,6 +930,7 @@ def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fit
         loading_uncertainty=True,
         pc_prior="ml",
         pc_prior_start=1,
+        volume_mask=volume_mask,
     )
 
     # Joint fit, then one fit per half-set, three steps each.
@@ -928,7 +944,7 @@ def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fit
             np.testing.assert_array_equal(priors[step], initial_prior)
         # Step 2 uses the per-component prior learned from the M-step of step 1 of the same fit.
         expected, _ = ppca_impl._per_component_shell_prior(
-            jnp.asarray(fitted[3 * fit + 1]), jnp.asarray(cov), dataset.volume_shape, floor
+            jnp.asarray(fitted[3 * fit + 1]), jnp.asarray(cov), dataset.volume_shape, floor, np.full(2, 0.25)
         )
         np.testing.assert_allclose(priors[3 * fit + 2], expected, rtol=1e-5)
         assert not np.allclose(priors[3 * fit + 2][:, 0], priors[3 * fit + 2][:, 1])

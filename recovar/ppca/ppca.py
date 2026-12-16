@@ -722,7 +722,7 @@ def _prior_shell_floor(W_prior, volume_shape, n_shells, fraction):
     return fraction * total / np.maximum(count, 1)
 
 
-def _per_component_shell_prior(W, loading_cov_shell, volume_shape, floor):
+def _per_component_shell_prior(W, loading_cov_shell, volume_shape, floor, support_fraction):
     """Per-component shell prior variances of the loadings by type-II maximum likelihood.
 
     The prior ``W_k(xi) ~ N(0, tau2_k(|xi|))`` gets one variance per component and Fourier shell in
@@ -734,16 +734,24 @@ def _per_component_shell_prior(W, loading_cov_shell, volume_shape, floor):
     is the total shell variance divided by the number of components and is far too wide for a weak
     component. See docs/math/ppca_loading_uncertainty.md.
 
+    A component restricted to a real-space support filling a fraction ``f`` of the box has about
+    ``f`` times as many free Fourier coefficients per shell, and a draw from its prior has
+    ``E|W(xi)|^2 = f tau2``; the update is the shell second moment divided by ``f`` (without it a
+    shell with no data would lose a factor ``f`` per iteration).
+
     ``W``: (half_vol, q) half-Fourier loadings. ``loading_cov_shell``: (n_shells, q, q), from the
     same M-step. ``floor``: (n_shells,) lower bound of every variance (keeps the M-step solve
-    well conditioned). Returns the full-volume prior (volume, q) and ``tau2`` (q, n_shells).
+    well conditioned). ``support_fraction``: (q,) ``f`` of each component, as given to
+    :func:`_shell_averaged_loading_covariance`. Returns the full-volume prior (volume, q) and
+    ``tau2`` (q, n_shells).
     """
     n_shells = loading_cov_shell.shape[0]
     shell = _shell_index_half(volume_shape, n_shells)
     count = jax.ops.segment_sum(jnp.ones(shell.shape, jnp.float32), shell, num_segments=n_shells)
     power = jax.ops.segment_sum(jnp.abs(jnp.asarray(W)) ** 2, shell, num_segments=n_shells)
     second = power / jnp.maximum(count, 1.0)[:, None] + jnp.diagonal(jnp.asarray(loading_cov_shell), axis1=1, axis2=2)
-    tau2 = np.maximum(np.asarray(second, dtype=np.float64).T, np.asarray(floor, dtype=np.float64)[None, :])
+    second = np.asarray(second, dtype=np.float64).T / np.asarray(support_fraction, dtype=np.float64)[:, None]
+    tau2 = np.maximum(second, np.asarray(floor, dtype=np.float64)[None, :])
     return _shell_values_to_volume(tau2, volume_shape).astype(np.float32), tau2
 
 
@@ -2215,6 +2223,8 @@ def EM(
     # The prior the fit starts from: the fits without a half-set of the cross-fit start from it too,
     # not from the per-component prior learned here on all images.
     W_prior_initial = W_prior
+    # Support fraction of each component, as in the M-step's posterior covariance of the loadings.
+    pc_support_fraction = _support_fraction_per_component(volume_mask, masks, pc_mask_assignment, basis_size)
     for iter_i in range(EM_iter):
         # Contrast warmup: skip contrast for first few iters when random W
         # makes H >> I and causes contrast to collapse to the grid boundary.
@@ -2270,7 +2280,9 @@ def EM(
                 # M-step uses it (docs/math/ppca_loading_uncertainty.md).
                 if pc_prior_floor is None:
                     pc_prior_floor = _prior_shell_floor(W_prior, vs, loading_cov_shell.shape[0], 1e-6)
-                W_prior, pc_prior_shells = _per_component_shell_prior(W, loading_cov_shell, vs, pc_prior_floor)
+                W_prior, pc_prior_shells = _per_component_shell_prior(
+                    W, loading_cov_shell, vs, pc_prior_floor, pc_support_fraction
+                )
                 logger.info(
                     "  iter %d: per-component prior, variance at shell 10 / last shell of each component: %s",
                     iter_i,
