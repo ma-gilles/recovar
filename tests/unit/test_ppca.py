@@ -1563,8 +1563,8 @@ def test_em_crossfit_uses_for_each_image_the_loadings_fitted_without_its_half_se
     coefficients = np.linalg.lstsq(U_out, W_step, rcond=None)[0]
     np.testing.assert_allclose(U_out @ coefficients, W_step, atol=1e-3 * np.abs(W_step).max())
 
-    # The latent covariance is fitted on the chosen images. Those of half-set k are compared with the
-    # projection of the joint orthonormal basis on the span of the loadings without half-set k.
+    # The latent covariance is fitted on the chosen images. Those of half-set k are measured along the
+    # orthonormal basis of the span of the loadings without half-set k nearest to the joint one.
     np.testing.assert_array_equal(seen["statistics"][0]["images"], [2])
     np.testing.assert_array_equal(seen["statistics"][1]["images"], [3, 7])
     assert seen["n_statistics"] == 3
@@ -1578,11 +1578,16 @@ def test_em_crossfit_uses_for_each_image_the_loadings_fitted_without_its_half_se
 
     for k in range(2):
         without = real_space(seen["W_without"][k])
-        np.testing.assert_allclose(
-            real_space(seen["statistics"][k]["loadings"]),
-            projection_on(without, U_joint),
-            atol=1e-4 * np.abs(U_joint).max(),
-        )
+        measured = real_space(seen["statistics"][k]["loadings"])
+        # In the span, orthonormal (real-space norm 1/8 for 64 voxels), and nearest to the joint basis
+        # (orthogonal Procrustes: the Gram matrix with it is symmetric positive definite) ...
+        np.testing.assert_allclose(projection_on(without, measured), measured, atol=1e-4 * np.abs(U_joint).max())
+        np.testing.assert_allclose(64 * measured @ measured.T, np.eye(2), atol=1e-4)
+        gram = 64 * measured @ U_joint.T
+        np.testing.assert_allclose(gram, gram.T, atol=1e-4)
+        assert np.all(np.linalg.eigvalsh(0.5 * (gram + gram.T)) > 0)
+        # ... which is not the projection of the joint basis on the span: its columns have unit norm.
+        assert np.abs(measured - projection_on(without, U_joint)).max() > 1e-2 * np.abs(U_joint).max()
 
     # The posteriors of half-set k are an E-step with the returned loadings projected on the span
     # of the loadings without half-set k, taken as known.

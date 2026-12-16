@@ -102,50 +102,41 @@ regime.
 The mean volume $\mu$ is still the one of all images; its dependence on a single image
 is of order $1/N$ and is not amplified by a latent.
 
-## The basis each image is compared with
+## The bases each image is compared with
 
 $W_{-k}$ is estimated from half of the images, so the prior shrinks it more than the
 joint $W$ (bias 1 again); its span differs slightly, and an independent EM run ends in
 its own rotation of the latent coordinates. The latent coordinates must mean the same
 thing for every image and for the stored basis: they are the coordinates $z$ along $U$.
-$W_{-k}$ only decides which part of each component an image of half-set $k$ is compared
-with: the image is compared with
+Only the span of $W_{-k}$ is used, through two orthonormal-basis constructions
+(`_fold_span_bases`). Let $U_{-k}$ be the orthonormal basis of that span that the SVD of
+$W_{-k}$ returns, and $U_{-k}^T U = P \Sigma Q^T$. The singular values $\Sigma$ are the
+cosines of the principal angles between the two spans, reported in
+`posterior_info["crossfit"]["subspace_cosines"]`.
 
-$$
-P_{-k} U, \qquad P_{-k} = U_{-k} U_{-k}^T ,
-$$
+- The **aligned basis** $\tilde U_{-k} = U_{-k} P Q^T$ is the orthonormal basis of the span
+  nearest to $U$ (orthogonal Procrustes). Its column $j$ is the direction that $W_{-k}$
+  fits in place of $U_j$. The latent covariance is fitted with each image of half-set $k$
+  measured along it (next section). Turned into loadings like $U$ below, it also gives the
+  components of each half-set fit for the per-component diagnostics
+  (`component_fold_power`, `component_fsc`).
+- The **projection** $P_{-k} U$, $P_{-k} = U_{-k} U_{-k}^T$, is the part of each stored
+  component that $W_{-k}$ can represent. The posterior of each image is computed with it
+  (see "Posteriors and embedding"). In these terms $P_{-k} U = \tilde U_{-k}\, Q \Sigma Q^T$.
 
-the orthogonal projection of $U$ on the span of $W_{-k}$, with $U_{-k}$ the orthonormal
-basis of that span that the SVD of $W_{-k}$ returns (`_fold_span_bases`). Neither the
-scale of $W_{-k}$ (its shrinkage) nor its rotation enters. $U_{-k}$ is used as the SVD
-returns it, never as $W_{-k}$ divided by its singular values: a component that a fit
-switched off has a singular value near zero, and that division would turn rounding
+Neither the scale of $W_{-k}$ (its shrinkage) nor its rotation enters. $U_{-k}$ is used as
+the SVD returns it, never as $W_{-k}$ divided by its singular values: a component that a
+fit switched off has a singular value near zero, and that division would turn rounding
 errors into a direction.
-
-This is the image model of the stored components, $y_i = c_i A_i(\mu + U z_i)$, with the
-part of $U z_i$ outside the span of $W_{-k}$ left out: that part is what $W_{-k}$ cannot
-tell from noise without image $i$. A component that $W_{-k}$ reproduces well is compared in
-full; one that it misses is compared through its projection, whose norm is the cosine
-between the two, so the image says less about that coordinate; one outside the span is
-not compared at all and keeps its prior.
-
-With $U_{-k}^T U = P \Sigma Q^T$, the singular values $\Sigma$ are the cosines of the
-principal angles between the two spans, reported in
-`posterior_info["crossfit"]["subspace_cosines"]`. The orthonormal basis of the span
-nearest to $U$, $\tilde U_{-k} = U_{-k} P Q^T$ (orthogonal Procrustes), turned into
-loadings like $U$ below, gives the components of each half-set fit in the latent
-coordinates of $U$; it serves the per-component diagnostics only
-(`component_fold_power`, `component_fsc`). In these terms $P_{-k} U = \tilde U_{-k}\,
-Q \Sigma Q^T$.
 
 ## Latent covariance and contrast prior
 
 With the bases fixed, $B$ and $s^2$ maximise the likelihood of the chosen images, each
-compared with the projection on the span that did not see it:
+measured along the aligned basis of the span that did not see it:
 
 $$
 (\hat B, \hat s^2) = \arg\max_{B, s^2} \sum_k \sum_{i \in \text{half-set } k}
-\log p(y_i \mid P_{-k} U, B, s^2).
+\log p(y_i \mid \tilde U_{-k}, B, s^2).
 $$
 
 This is a small problem, solved by EM (`_fit_latent_covariance`). With whitened
@@ -156,7 +147,7 @@ H_i = (A_i \bar U)^T (A_i \bar U),\quad g_i = (A_i \bar U)^T y_i,\quad
 h_i = (A_i \bar U)^T A_i\mu,
 $$
 
-with $\bar U = P_{-k} U$ for an image of half-set $k$,
+with $\bar U = \tilde U_{-k}$ for an image of half-set $k$,
 
 and for $c_i = 1$ an EM step is
 
@@ -179,6 +170,26 @@ single precision their changes stall near the stopping threshold of $10^{-6}$.
 The loadings become $W = (U R)\,\mathrm{diag}(\sqrt{\hat s})$ with
 $\hat B = R\,\mathrm{diag}(\hat s)\,R^T$; an image of half-set $k$ is scored with
 $P_{-k} W = (P_{-k} U R)\,\mathrm{diag}(\sqrt{\hat s})$.
+
+$\hat B$ is the variance of images along directions fitted without them, and it is stored
+as the variance along $U$: coordinate $j$ of $\tilde U_{-k}$ stands for coordinate $j$ of
+$U$, to within their principal angle. Fitting $B$ with the projection $P_{-k} U$ instead,
+under the model $y_i = c_i A_i(\mu + P_{-k} U z_i)$, is not equivalent. Take one component
+that $W_{-k}$ reproduces with cosine $\gamma$, so $P_{-k} U_j = \gamma\, \tilde U_{-k,j}$:
+the images show variance $v$ along $\tilde U_{-k,j}$, the model predicts
+$\gamma^2 B_{jj}$ there, and the fit returns $B_{jj} = v/\gamma^2$: all the signal along the
+half-set fit's own direction is put on $z_j$. In a one-component picture where $U_j$ and
+$\tilde U_{-k,j}$ have cosines $a$ and $a'$ with the true direction of variance $s$, and
+$\gamma \approx a a'$, the variance along $U_j$ is $a^2 s$. The fit with the projection returns
+$s/a^2$, too large by $1/a^4$; the fit with the aligned basis returns $a'^2 s$, too small by
+$a'^2/a^2$ ($a' \le a$: $W_{-k}$ is fitted on half as many images). Measured on six real
+sets (EMPIAR-10076 with and without a mask, 10180, 10028, 10073, 10345; ten components, two
+folds), the eigenvalues fitted with the projection were up to 2.6 times those fitted with
+the aligned basis, on the components with the lowest cosines. On images that no fit saw,
+whitened, with their Fourier pixels split at random into two sets, the stored model
+predicted each set from the embedding of the other less well with the projection's
+eigenvalues on all six sets (gain in held-out log-likelihood at Nyquist, for example 11.2
+against 12.8 on 10180 and 4.42 against 4.47 on 10028).
 
 By default every image contributes to this fit. `--ppca-crossfit-covariance-images N`
 restricts it to $N$ images drawn at random, half from each half-set
@@ -264,8 +275,9 @@ $p(y \mid z, c)$ is Gaussian in $z$ with precision $c^2 H$ and mean
 $(c^2 H)^{-1}(c\,g - c^2 h)$. These fill `latent_coords_noreg` and
 `latent_precision_noreg`.
 
-The posterior is that of the coordinates $z$ along $U$ under the model above: prior
-$N(0, \hat B)$, and the image compared with $P_{-k} U z$. In the latent coordinates of the
+The posterior is that of the coordinates $z$ along $U$: prior $N(0, \hat B)$, and the image
+compared with $P_{-k} U z$, the stored components restricted to what $W_{-k}$ can represent
+(with the noise scale $\hat\tau$ and the contrast prior fitted with $\hat B$). In the latent coordinates of the
 returned loadings, $w$ with $U z = W w$, this is an E-step with the loadings $P_{-k} W$ and
 the identity prior, so the returned posteriors are in the same coordinates as those of a
 fit without cross-fitting and only the rotation to the stored basis follows (`EM`).

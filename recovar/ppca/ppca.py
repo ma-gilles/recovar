@@ -1865,21 +1865,28 @@ def _crossfit_latent_model(
     ``W = U diag(sqrt(s)) Vt`` with ``U`` orthonormal. The M-step returns the mode of ``W`` under
     its prior, which shrinks ``s``, and the images that selected the components over-state the
     variance along them. ``datasets_and_loadings`` pairs each set of images with loadings
-    re-estimated without them. The latent coordinates of every image are those along ``U``; an image
-    is compared with the projection of ``U`` on the span of the loadings re-estimated without it
-    (:func:`_fold_span_bases`). Those loadings decide which part of each component the image is
-    compared with; their own scale (their shrinkage) does not enter. With these bases fixed, the
-    maximum-likelihood covariance ``B`` of the coordinates has neither bias
-    (:func:`_fit_latent_covariance`); with a contrast model the variance of the contrast prior
-    ``N(1, s2)`` is estimated with it, and with ``learn_noise_scale`` the noise scale of the
-    latent statistic (``info["noise_scale"]``). With ``B = R diag(s_refit) R^T`` the loadings become
-    ``(U R) diag(sqrt(s_refit))``. See docs/math/ppca_crossfit.md.
+    re-estimated without them (:func:`_fold_span_bases` gives two bases of their span).
+
+    The covariance ``B`` of the coordinates along ``U`` is fitted with each image measured along
+    the orthonormal basis of that span nearest to ``U`` (``aligned``): directions fitted without
+    the image, so that the maximum-likelihood ``B`` has neither bias
+    (:func:`_fit_latent_covariance`); the scale of the re-estimated loadings (their shrinkage)
+    does not enter. With a contrast model the variance of the contrast prior ``N(1, s2)`` is
+    estimated with it, and with ``learn_noise_scale`` the noise scale of the latent statistic
+    (``info["noise_scale"]``). With ``B = R diag(s_refit) R^T`` the loadings become
+    ``(U R) diag(sqrt(s_refit))``.
+
+    The posterior of an image is that of its coordinates along the refitted loadings, the image
+    compared with their projection on the span (``projected``): what the loadings re-estimated
+    without it can represent. Fitting ``B`` with the projection instead over-states it: the
+    variance along a component that the span reproduces with cosine ``c`` comes out divided by
+    ``c**2``. See docs/math/ppca_crossfit.md.
 
     Returns ``(W_half, posterior_loadings, fold_loadings, info)``: the refitted loadings; for each
     entry of ``datasets_and_loadings``, the refitted loadings projected on the span of its loadings
-    (what its images are scored with, in the latent coordinates of ``W_half``); the orthonormal
-    basis of that span nearest to ``U``, turned into loadings the same way (the re-estimated
-    components themselves, for diagnostics); and a summary.
+    (what its images are scored with, in the latent coordinates of ``W_half``); the aligned basis
+    of that span turned into loadings the same way (what its images were measured with for ``B``,
+    and the re-estimated components for the diagnostics); and a summary.
     """
     if pc_mask_assignment is None:
         U_real, s_fit, _ = _orthonormalize_W_to_basis(W_half, volume_shape)
@@ -1901,7 +1908,7 @@ def _crossfit_latent_model(
             disc_type_mean=disc_type_mean,
             disc_type=disc_type,
         )
-        for (dataset, _), basis in zip(datasets_and_loadings, projected)
+        for (dataset, _), basis in zip(datasets_and_loadings, aligned)
     ]
     stats = {name: np.concatenate([part[name] for part in parts], axis=0) for name in parts[0]}
     fit = _fit_latent_covariance(
@@ -2076,8 +2083,9 @@ def EM(
             (docs/math/ppca_crossfit.md). The loadings are fitted on every image as usual, and
             once more on each half-set alone, from the same start. The latent covariance and the
             contrast prior are then the maximum-likelihood ones of ``crossfit_images``, each
-            under the loadings fitted without its half-set (:func:`_crossfit_latent_model`), and
-            the returned posteriors of every image are an E-step under that model with the
+            measured along the orthonormal basis of the span of the loadings fitted without its
+            half-set nearest to the joint one (:func:`_crossfit_latent_model`), and the returned
+            posteriors of every image are an E-step under that model with the
             returned loadings projected on the span of the loadings fitted without its half-set.
             Costs about one more EM run.
         crossfit_folds: Number of folds of the cross-fit. With the default 2 the folds are the
