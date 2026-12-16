@@ -165,8 +165,10 @@ near the spread of the true contrasts.
 
 ## One prior variance per component and shell (`--ppca-pc-prior ml`)
 
-Implementing functions: `_per_component_shell_prior` (update), `_component_shell_statistics`
-(diagnostics), option `pc_prior` of `recovar.ppca.ppca.EM`.
+Implementing functions: `_per_component_shell_prior` (update), `_shell_averaged_loading_covariance`
+(posterior covariance and, for MacKay's update, the fraction of each shell the data determine),
+`_component_shell_statistics` (diagnostics), options `pc_prior` and `pc_prior_update` of
+`recovar.ppca.ppca.EM`.
 
 The model above gives every component the same prior, $W_k(\xi) \sim N(0, \tau^2(|\xi|))$, with
 $\tau^2$ the total shell variance of the data divided by $q$. The components carry very different
@@ -192,6 +194,26 @@ is kept above $10^{-6}$ times the shared prior of its shell so that the M-step s
 conditioned. The prior is no longer invariant under rotations of the components; the likelihood
 still is, so the rotation is set where the data say little, in favour of concentrating the signal
 of a shell in few components.
+
+### The update: EM or MacKay's (`--ppca-pc-prior-update`)
+
+Given the latent moments, the shell's loadings have a Gaussian posterior and the marginal likelihood
+of $\tau_k^2(s)$ is stationary where $\tau_k^2 = |S_s|^{-1} \sum_{\xi} (|\bar W_k|^2 +
+\operatorname{Cov}_{kk})/f_k$, the EM update above. Writing $\gamma_k(s) = 1 - |S_s|^{-1}
+\sum_\xi \operatorname{Cov}(W(\xi))_{kk} / \tau_k^2$ for the fraction of the shell's coefficients
+that the data determine (0 where they say nothing, 1 where they fix the loading; the support
+fraction cancels), the same condition reads $\tau_k^2 = |S_s|^{-1} \sum_\xi |\bar W_k|^2 / (f_k
+\gamma_k)$, MacKay's (1992) update (`--ppca-pc-prior-update mackay`). The two iterations have the
+same fixed points and differ in speed. For one coefficient with data precision $a$ and a signal
+whose maximum-likelihood variance gives it a signal-to-noise ratio $x = a \tau^2$, the distance to
+the fixed point shrinks per iteration by $(1 + 2x)/(1 + x)^2 = 1 - x^2/(1+x)^2$ with EM and by
+$1/(1 + x)$ with MacKay's update: at $x = 0.1$, 0.99 against 0.91, about 280 iterations against 24
+for a tenfold reduction. High shells and weak components have small $x$, so after the default 20
+EM iterations their variances are still near their starting value. Where a component's signal is
+below the noise ($\tau^2 \to 0$ is the maximum) EM slows down as $\tau^2$ shrinks, while MacKay's
+update keeps shrinking it by a constant factor. In a shell where the data determine less than one
+coefficient ($f_k |S_s| \gamma_k < 1$, e.g. beyond the images' Nyquist) MacKay's ratio is 0/0 and
+the EM update, which then leaves the variance unchanged, is used.
 
 Diagnostics stored with the cross-fit summary: `component_fsc`, the Fourier shell correlation of
 each component between the two fits without a half-set (in the coordinates of the joint loadings),

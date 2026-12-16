@@ -664,7 +664,9 @@ def _n_loading_covariance_shells(image_shape):
     return int(np.ceil(np.sqrt(2.0) * max(image_shape) / 2)) + 2
 
 
-def _shell_averaged_loading_covariance(lhs_tri, reg_diag, volume_shape, image_shape, basis_size, support_fraction):
+def _shell_averaged_loading_covariance(
+    lhs_tri, reg_diag, volume_shape, image_shape, basis_size, support_fraction, return_prior_fraction=False
+):
     """Shell average of the posterior covariance of the loadings given the latent moments.
 
     Given the latent moments, the M-step objective is quadratic in W with precision
@@ -673,7 +675,11 @@ def _shell_averaged_loading_covariance(lhs_tri, reg_diag, volume_shape, image_sh
     A component restricted to a support that fills a fraction f of the box keeps a fraction f of
     that variance in each Fourier voxel. See docs/math/ppca_loading_uncertainty.md.
 
-    Returns ``(n_shells, q, q)``; shell index = rounded Fourier radius in voxels.
+    Returns ``(n_shells, q, q)``; shell index = rounded Fourier radius in voxels. With
+    ``return_prior_fraction`` also ``(n_shells, q)``: the shell mean of each component's posterior
+    variance over its prior variance, ``Cov(W(xi))_kk Lambda_k(xi)`` (1 where the data say nothing,
+    0 where they fix the loading; the support fraction cancels), for the update of
+    :func:`_per_component_shell_prior`.
     """
     n_shells = _n_loading_covariance_shells(image_shape)
     radius = ftu.full_volume_to_half_volume(
@@ -681,6 +687,7 @@ def _shell_averaged_loading_covariance(lhs_tri, reg_diag, volume_shape, image_sh
     ).reshape(-1)
     radius = jnp.clip(jnp.round(radius.real).astype(jnp.int32), 0, n_shells - 1)
     total = jnp.zeros((n_shells, basis_size, basis_size), dtype=jnp.float32)
+    prior_fraction = jnp.zeros((n_shells, basis_size), dtype=jnp.float32)
     count = jnp.zeros((n_shells,), dtype=jnp.float32)
     diagonal = jnp.arange(basis_size)
     for i0 in range(0, lhs_tri.shape[0], _MSTEP_CHUNK):
@@ -689,11 +696,18 @@ def _shell_averaged_loading_covariance(lhs_tri, reg_diag, volume_shape, image_sh
         if precision.ndim == 2:
             precision = precision[:, :, None]
         precision = precision.at[:, diagonal, diagonal].add(reg_diag[i0:i1])
-        total = total.at[radius[i0:i1]].add(jnp.linalg.inv(precision))
+        inverse = jnp.linalg.inv(precision)
+        total = total.at[radius[i0:i1]].add(inverse)
+        if return_prior_fraction:
+            ratio = jnp.real(jnp.diagonal(inverse, axis1=1, axis2=2)) * jnp.real(reg_diag[i0:i1])
+            prior_fraction = prior_fraction.at[radius[i0:i1]].add(ratio.astype(jnp.float32))
         count = count.at[radius[i0:i1]].add(1.0)
     fraction = np.asarray(support_fraction, dtype=np.float64)
     scale = jnp.asarray(np.sqrt(fraction[:, None] * fraction[None, :]), dtype=jnp.float32)
-    return scale[None] * total / jnp.maximum(count, 1.0)[:, None, None]
+    covariance = scale[None] * total / jnp.maximum(count, 1.0)[:, None, None]
+    if return_prior_fraction:
+        return covariance, prior_fraction / jnp.maximum(count, 1.0)[:, None]
+    return covariance
 
 
 def _shell_index_half(volume_shape, n_shells):
@@ -722,7 +736,7 @@ def _prior_shell_floor(W_prior, volume_shape, n_shells, fraction):
     return fraction * total / np.maximum(count, 1)
 
 
-def _per_component_shell_prior(W, loading_cov_shell, volume_shape, floor, support_fraction):
+def _per_component_shell_prior(W, loading_cov_shell, volume_shape, floor, support_fraction, prior_fraction=None):
     """Per-component shell prior variances of the loadings by type-II maximum likelihood.
 
     The prior ``W_k(xi) ~ N(0, tau2_k(|xi|))`` gets one variance per component and Fourier shell in
@@ -739,6 +753,18 @@ def _per_component_shell_prior(W, loading_cov_shell, volume_shape, floor, suppor
     ``E|W(xi)|^2 = f tau2``; the update is the shell second moment divided by ``f`` (without it a
     shell with no data would lose a factor ``f`` per iteration).
 
+    With ``prior_fraction`` ((n_shells, q), the shell mean of ``Cov(W(xi))_kk / tau2_k`` under the
+    prior the M-step used) the update is MacKay's (1992) in place of EM's,
+    ``tau2_k(s) = mean |E W_k|^2 / (f gamma)`` with ``gamma = 1 - prior_fraction`` the fraction of
+    the shell's coefficients the data determine. Both have the same fixed points (where the shell
+    marginal likelihood is stationary), but where a voxel's signal-to-noise ratio ``x`` (data
+    precision times prior variance) is small, each iteration shrinks the distance to the fixed
+    point by a factor ``1 - O(x^2)`` with EM and ``1 - O(x)`` with MacKay's update, so EM leaves the
+    high shells and weak components near their starting variance for hundreds of iterations
+    (docs/math/ppca_loading_uncertainty.md). A shell where the data determine less than one of the component's coefficients
+    (``f |S_s| gamma < 1``, e.g. beyond the images' Nyquist) keeps the EM update there, which
+    leaves its variance unchanged.
+
     ``W``: (half_vol, q) half-Fourier loadings. ``loading_cov_shell``: (n_shells, q, q), from the
     same M-step. ``floor``: (n_shells,) lower bound of every variance (keeps the M-step solve
     well conditioned). ``support_fraction``: (q,) ``f`` of each component, as given to
@@ -749,8 +775,15 @@ def _per_component_shell_prior(W, loading_cov_shell, volume_shape, floor, suppor
     shell = _shell_index_half(volume_shape, n_shells)
     count = jax.ops.segment_sum(jnp.ones(shell.shape, jnp.float32), shell, num_segments=n_shells)
     power = jax.ops.segment_sum(jnp.abs(jnp.asarray(W)) ** 2, shell, num_segments=n_shells)
-    second = power / jnp.maximum(count, 1.0)[:, None] + jnp.diagonal(jnp.asarray(loading_cov_shell), axis1=1, axis2=2)
-    second = np.asarray(second, dtype=np.float64).T / np.asarray(support_fraction, dtype=np.float64)[:, None]
+    mean_power = power / jnp.maximum(count, 1.0)[:, None]
+    second = mean_power + jnp.diagonal(jnp.asarray(loading_cov_shell), axis1=1, axis2=2)
+    fraction = np.asarray(support_fraction, dtype=np.float64)[:, None]
+    second = np.asarray(second, dtype=np.float64).T / fraction
+    if prior_fraction is not None:
+        determined = 1.0 - np.asarray(prior_fraction, dtype=np.float64).T
+        n_determined = fraction * np.asarray(count, dtype=np.float64)[None, :] * determined
+        mackay = (np.asarray(mean_power, dtype=np.float64).T / fraction) / np.maximum(determined, 1e-30)
+        second = np.where(n_determined >= 1.0, mackay, second)
     tau2 = np.maximum(second, np.asarray(floor, dtype=np.float64)[None, :])
     return _shell_values_to_volume(tau2, volume_shape).astype(np.float32), tau2
 
@@ -1018,13 +1051,14 @@ def EM_step_half(
 
     if extras_out is not None:
         extras_out["second_moment_c"] = np.concatenate(second_moment_cs, axis=0)
-        extras_out["loading_cov_shell"] = _shell_averaged_loading_covariance(
+        extras_out["loading_cov_shell"], extras_out["loading_prior_fraction"] = _shell_averaged_loading_covariance(
             lhs_summed,
             reg_half,
             volume_shape,
             ref.image_shape,
             basis_size,
             _support_fraction_per_component(mask, masks, pc_mask_assignment, basis_size),
+            return_prior_fraction=True,
         )
 
     if jnp.any(jnp.isnan(W)):
@@ -2053,6 +2087,7 @@ def EM(
     fit_datasets=None,
     pc_prior="shared",
     pc_prior_start=4,
+    pc_prior_update="em",
 ):
     """Run EM for L2-regularized PPCA.
 
@@ -2106,6 +2141,9 @@ def EM(
             maximum likelihood (:func:`_per_component_shell_prior`); needs ``loading_uncertainty``.
             The fits without a half-set of the cross-fit do the same.
         pc_prior_start: First iteration whose M-step result updates the per-component prior.
+        pc_prior_update: ``"em"`` (default) or ``"mackay"``: the fixed-point update of the
+            per-component prior (:func:`_per_component_shell_prior`); same fixed points, MacKay's
+            converges in far fewer iterations where the signal-to-noise ratio is low.
 
         fit_datasets: Datasets whose images the loadings are fitted on, in place of the two
             half-sets of ``experiment_dataset`` (used for the fits without a half-set). The
@@ -2138,6 +2176,10 @@ def EM(
     # eigenvalue = np.ones(basis_size)
     if pc_prior not in ("shared", "ml"):
         raise ValueError(f"pc_prior must be 'shared' or 'ml', not {pc_prior!r}")
+    if pc_prior_update not in ("em", "mackay"):
+        raise ValueError(f"pc_prior_update must be 'em' or 'mackay', not {pc_prior_update!r}")
+    if pc_prior_update != "em" and pc_prior != "ml":
+        raise ValueError(f"pc_prior_update={pc_prior_update!r} updates the per-component prior: it needs pc_prior='ml'")
     if pc_prior == "ml" and not loading_uncertainty:
         raise ValueError("pc_prior='ml' needs loading_uncertainty: its update uses the posterior covariance of W")
     if pc_prior == "ml" and (projcov_every > 0 or refitb_every > 0):
@@ -2167,6 +2209,7 @@ def EM(
             loading_uncertainty=loading_uncertainty,
             pc_prior=pc_prior,
             pc_prior_start=pc_prior_start,
+            pc_prior_update=pc_prior_update,
         )
         if projcov_every > 0 or refitb_every > 0:
             raise ValueError("cross-fitting cannot be combined with the projected-covariance or RefitB refinements")
@@ -2297,7 +2340,12 @@ def EM(
                 if pc_prior_floor is None:
                     pc_prior_floor = _prior_shell_floor(W_prior, vs, loading_cov_shell.shape[0], 1e-6)
                 W_prior, pc_prior_shells = _per_component_shell_prior(
-                    W, loading_cov_shell, vs, pc_prior_floor, pc_support_fraction
+                    W,
+                    loading_cov_shell,
+                    vs,
+                    pc_prior_floor,
+                    pc_support_fraction,
+                    prior_fraction=_step_extras["loading_prior_fraction"] if pc_prior_update == "mackay" else None,
                 )
                 logger.info(
                     "  iter %d: per-component prior, variance at shell 10 / last shell of each component: %s",
@@ -2611,6 +2659,7 @@ def EM(
             crossfit_info["component_fsc"] = diag_stats["fsc"]
         crossfit_info["component_power"] = _component_shell_statistics([W], volume_shape, n_diag_shells)["power"][0]
         crossfit_info["pc_prior"] = pc_prior
+        crossfit_info["pc_prior_update"] = pc_prior_update
         crossfit_info["pc_prior_shells"] = pc_prior_shells
         # Posterior of every image under that model, in the latent coordinates of the returned
         # loadings, each image compared with their projection on the span of the loadings fitted

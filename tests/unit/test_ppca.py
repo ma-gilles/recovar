@@ -661,6 +661,29 @@ def test_shell_averaged_loading_covariance_is_the_inverse_precision_times_the_su
     np.testing.assert_allclose(np.asarray(cov), np.tile(expected, (cov.shape[0], 1, 1)), rtol=1e-6, atol=1e-7)
 
 
+def test_shell_averaged_loading_covariance_returns_each_component_posterior_over_prior_variance():
+    import recovar.core.fourier_transform_utils as ftu
+    from recovar.ppca import ppca as ppca_impl
+
+    volume_shape, image_shape, q = (8, 8, 8), (8, 8), 2
+    half_volume_size = int(np.prod(ftu.volume_shape_to_half_volume_shape(volume_shape)))
+    lhs_tri = jnp.asarray(np.tile(np.array([3.0, 0.0, 3.0], dtype=np.float32), (half_volume_size, 1)))
+    # Prior precisions 1 and 2: posterior variances 1/4 and 1/5, over prior variances 1 and 1/2.
+    reg = jnp.asarray(np.tile(np.array([1.0, 2.0], dtype=np.float32), (half_volume_size, 1)))
+
+    cov, prior_fraction = ppca_impl._shell_averaged_loading_covariance(
+        lhs_tri, reg, volume_shape, image_shape, q, np.array([0.25, 1.0]), return_prior_fraction=True
+    )
+
+    n_shells = ppca_impl._n_loading_covariance_shells(image_shape)
+    np.testing.assert_allclose(np.asarray(cov)[:, [0, 1], [0, 1]], np.tile([0.25 / 4, 1 / 5], (n_shells, 1)), rtol=1e-6)
+    # The support fraction scales the covariance but not the fraction: it cancels against the prior's.
+    shells_with_voxels = np.unique(_half_volume_shells(ppca_impl, volume_shape, n_shells))
+    np.testing.assert_allclose(
+        np.asarray(prior_fraction)[shells_with_voxels], np.tile([0.25, 0.4], (shells_with_voxels.size, 1)), rtol=1e-6
+    )
+
+
 def test_support_fraction_per_component_follows_the_mask_assignment():
     from recovar.ppca import ppca as ppca_impl
 
@@ -897,13 +920,103 @@ def test_per_component_shell_prior_is_the_posterior_second_moment_of_each_compon
     np.testing.assert_allclose(prior, tau2[:, full_shell].T, rtol=1e-6)
 
 
+def test_mackay_update_of_the_per_component_prior_has_the_em_fixed_points_and_keeps_em_where_the_data_say_nothing():
+    from recovar.ppca import ppca as ppca_impl
+
+    volume_shape, q, n_shells = (4, 4, 4), 2, 5
+    rng = np.random.default_rng(4)
+    W = (rng.normal(size=(48, q)) + 1j * rng.normal(size=(48, q))).astype(np.complex64)
+    fraction = np.array([1.0, 0.25])
+    unscaled = np.array([0.5, 0.25])
+    cov = np.zeros((n_shells, q, q), dtype=np.float32)
+    cov[:, 0, 0], cov[:, 1, 1] = fraction * unscaled
+    floor = np.zeros(n_shells)
+    _, tau2_em = ppca_impl._per_component_shell_prior(jnp.asarray(W), jnp.asarray(cov), volume_shape, floor, fraction)
+    shell = _half_volume_shells(ppca_impl, volume_shape, n_shells)
+    filled = np.unique(shell)
+
+    # At a fixed point of the EM update (posterior variance over prior variance consistent with it),
+    # MacKay's update returns the same variances.
+    at_fixed_point = (unscaled[:, None] / tau2_em).T
+    _, tau2_mackay = ppca_impl._per_component_shell_prior(
+        jnp.asarray(W), jnp.asarray(cov), volume_shape, floor, fraction, prior_fraction=at_fixed_point
+    )
+    np.testing.assert_allclose(tau2_mackay[:, filled], tau2_em[:, filled], rtol=1e-5)
+
+    # Elsewhere it is the shell power over the determined fraction of the coefficients.
+    half = np.full((n_shells, q), 0.5)
+    half[filled[0]] = 1.0  # the data determine nothing in this shell: the EM update is kept
+    _, tau2_half = ppca_impl._per_component_shell_prior(
+        jnp.asarray(W), jnp.asarray(cov), volume_shape, floor, fraction, prior_fraction=half
+    )
+    for s in filled[1:]:
+        power = np.mean(np.abs(W[shell == s]) ** 2, axis=0)
+        np.testing.assert_allclose(tau2_half[:, s], power / fraction / 0.5, rtol=1e-5)
+    np.testing.assert_allclose(tau2_half[:, filled[0]], tau2_em[:, filled[0]], rtol=1e-6)
+
+
+def test_mackay_update_approaches_the_shell_maximum_likelihood_far_faster_than_em():
+    """One real coefficient per half-volume voxel with data precision a and data b ~ N(0, a + a^2 tau*^2),
+    tau*^2 = 0.2 (signal-to-noise ratio about 0.2), starting from a variance ten times too wide: both
+    updates have the shell's maximum of the marginal likelihood as fixed point, and after 20 iterations
+    MacKay's is several times closer to it than EM's in every shell; where the maximum is at zero (no
+    signal) it is several times smaller."""
+    from recovar.ppca import ppca as ppca_impl
+
+    volume_shape, n_shells = (16, 16, 16), 12
+    shell = _half_volume_shells(ppca_impl, volume_shape, n_shells)
+    rng = np.random.default_rng(5)
+    a = rng.uniform(0.5, 1.5, size=shell.size)
+    b = rng.normal(size=shell.size) * np.sqrt(a + a**2 * 0.2)
+    count = np.bincount(shell, minlength=n_shells)
+
+    def stationarity(tau2):  # d log p(b | tau2) / d tau2 per shell, times 2
+        v = a + a**2 * tau2[shell]
+        return np.bincount(shell, weights=-(a**2) / v + b**2 * a**2 / v**2, minlength=n_shells)
+
+    lo, hi = np.full(n_shells, 1e-8), np.full(n_shells, 1e3)
+    for _ in range(200):  # bisection in log scale; the derivative is positive below the maximum
+        mid = np.sqrt(lo * hi)
+        up = stationarity(mid) > 0
+        lo, hi = np.where(up, mid, lo), np.where(up, hi, mid)
+    tau2_ml = np.sqrt(lo * hi)
+    interior = np.flatnonzero((count >= 100) & (tau2_ml > 0.05))
+    boundary = np.flatnonzero((count >= 100) & (tau2_ml < 1e-6))
+    assert interior.size >= 5 and boundary.size >= 1
+
+    def iterate(update, n_iterations):
+        tau2 = np.full(n_shells, 2.0)
+        for _ in range(n_iterations):
+            posterior_variance = 1.0 / (a + 1.0 / tau2[shell])
+            mean = (posterior_variance * b).astype(np.complex64)[:, None]
+            cov = np.bincount(shell, weights=posterior_variance, minlength=n_shells) / np.maximum(count, 1)
+            ratio = np.bincount(shell, weights=posterior_variance / tau2[shell], minlength=n_shells) / np.maximum(count, 1)
+            _, new = ppca_impl._per_component_shell_prior(
+                jnp.asarray(mean), jnp.asarray(cov[:, None, None].astype(np.float32)), volume_shape,
+                np.zeros(n_shells), np.ones(1), prior_fraction=ratio[:, None] if update == "mackay" else None,
+            )  # fmt: skip
+            tau2 = new[0]
+        return tau2
+
+    mackay, em = iterate("mackay", 20), iterate("em", 20)
+    error_mackay = np.abs(mackay[interior] / tau2_ml[interior] - 1)
+    error_em = np.abs(em[interior] / tau2_ml[interior] - 1)
+    assert np.all(error_mackay < 0.2 * error_em)
+    assert np.all(mackay[boundary] < 0.5 * em[boundary])
+    # Both have the maximum as their fixed point.
+    assert np.max(np.abs(iterate("em", 3000)[interior] / tau2_ml[interior] - 1)) < 1e-3
+    assert np.max(np.abs(iterate("mackay", 300)[interior] / tau2_ml[interior] - 1)) < 1e-3
+
+
+@pytest.mark.parametrize("update", ["em", "mackay"])
 def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fits_start_from_the_initial_prior(
-    monkeypatch,
+    monkeypatch, update
 ):
     ppca_impl, dataset, W_initial, W_step, _, seen = _crossfit_em_fixture(monkeypatch)
     n_shells = ppca_impl._n_loading_covariance_shells(dataset.image_shape)
     cov = np.zeros((n_shells, 2, 2), dtype=np.float32)
     cov[:, 0, 0], cov[:, 1, 1] = 0.5, 0.25
+    prior_fraction = np.full((n_shells, 2), 0.5, dtype=np.float32)
     fitted_step = ppca_impl.EM_step_half
     priors, fitted = [], []
 
@@ -911,6 +1024,7 @@ def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fit
         priors.append(np.asarray(W_prior))
         outputs = fitted_step(halfset_datasets, mean, W, batch_size, W_prior, *args, **kwargs)
         kwargs["extras_out"]["loading_cov_shell"] = jnp.asarray(cov)
+        kwargs["extras_out"]["loading_prior_fraction"] = jnp.asarray(prior_fraction)
         fitted.append(np.asarray(outputs[0]))
         return outputs
 
@@ -930,6 +1044,7 @@ def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fit
         loading_uncertainty=True,
         pc_prior="ml",
         pc_prior_start=1,
+        pc_prior_update=update,
         volume_mask=volume_mask,
     )
 
@@ -944,12 +1059,14 @@ def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fit
             np.testing.assert_array_equal(priors[step], initial_prior)
         # Step 2 uses the per-component prior learned from the M-step of step 1 of the same fit.
         expected, _ = ppca_impl._per_component_shell_prior(
-            jnp.asarray(fitted[3 * fit + 1]), jnp.asarray(cov), dataset.volume_shape, floor, np.full(2, 0.25)
-        )
+            jnp.asarray(fitted[3 * fit + 1]), jnp.asarray(cov), dataset.volume_shape, floor, np.full(2, 0.25),
+            prior_fraction=prior_fraction if update == "mackay" else None,
+        )  # fmt: skip
         np.testing.assert_allclose(priors[3 * fit + 2], expected, rtol=1e-5)
         assert not np.allclose(priors[3 * fit + 2][:, 0], priors[3 * fit + 2][:, 1])
     crossfit = posterior_info["crossfit"]
     assert crossfit["pc_prior"] == "ml"
+    assert crossfit["pc_prior_update"] == update
     assert crossfit["pc_prior_shells"].shape == (2, n_shells)
     assert crossfit["component_fsc"].shape == (2, n_shells)
     assert crossfit["component_fold_power"].shape == (2, 2, n_shells)
@@ -962,6 +1079,8 @@ def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fit
         ({"pc_prior": "ml"}, "needs loading_uncertainty"),
         ({"pc_prior": "ml", "loading_uncertainty": True, "refitb_every": 2}, "cannot be combined"),
         ({"pc_prior": "per-component"}, "must be 'shared' or 'ml'"),
+        ({"pc_prior_update": "mackay"}, "needs pc_prior='ml'"),
+        ({"pc_prior": "ml", "loading_uncertainty": True, "pc_prior_update": "newton"}, "must be 'em' or 'mackay'"),
     ],
 )
 def test_em_refuses_the_per_component_prior_without_its_requirements(monkeypatch, overrides, message):

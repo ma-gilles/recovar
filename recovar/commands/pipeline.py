@@ -547,6 +547,17 @@ def add_args(parser: argparse.ArgumentParser):
         ),
     )
     adv.add_argument(
+        "--ppca-pc-prior-update",
+        dest="ppca_pc_prior_update",
+        choices=("em", "mackay"),
+        default="em",
+        help=(
+            "Update of the per-component prior of --ppca-pc-prior ml after each M-step. 'em' (default): "
+            "the posterior second moment of the loadings. 'mackay': MacKay's update, with the same fixed "
+            "points, which converges in far fewer iterations in shells and components with little signal."
+        ),
+    )
+    adv.add_argument(
         "--ppca-loading-uncertainty",
         dest="ppca_loading_uncertainty",
         action="store_true",
@@ -1449,6 +1460,7 @@ def _run_ppca_refinement(
             update_noise=ppca_update_noise,
             loading_uncertainty=bool(getattr(args, "ppca_loading_uncertainty", False)),
             pc_prior=str(getattr(args, "ppca_pc_prior", "shared")),
+            pc_prior_update=str(getattr(args, "ppca_pc_prior_update", "em")),
             crossfit_images=(
                 _select_ppca_crossfit_images(fit_dataset, n_crossfit_covariance_images) if crossfit else None
             ),
@@ -2113,6 +2125,7 @@ def standard_recovar_pipeline(args):
                 "ppca_effective_zdim": int(getattr(args, "ppca_effective_zdim", 0)),
                 "ppca_crossfit": ppca_result["crossfit"],
                 "ppca_pc_prior": str(getattr(args, "ppca_pc_prior", "shared")),
+                "ppca_pc_prior_update": str(getattr(args, "ppca_pc_prior_update", "em")),
                 "embedding_source": ppca_result["embedding_source"],
             }
         else:
