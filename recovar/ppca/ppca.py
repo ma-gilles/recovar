@@ -1134,14 +1134,6 @@ def _rotate_posteriors_to_basis(expected_zs, second_moment_zs, Vt):
     return mean.astype(np.float32), second.astype(np.float32)
 
 
-def _map_posteriors(expected_zs, second_moment_zs, maps):
-    """Posterior moments of ``M_n z`` from those of ``z``, with one matrix ``M_n`` per image."""
-    maps = np.asarray(maps, dtype=np.float64)
-    mean = np.einsum("nab,nb->na", maps, np.asarray(expected_zs, dtype=np.float64))
-    second = np.einsum("nab,nbc,ndc->nad", maps, np.asarray(second_moment_zs, dtype=np.float64), maps)
-    return mean.astype(np.float32), second.astype(np.float32)
-
-
 def _orthonormalize_W_to_basis(W_half, volume_shape):
     """Orthonormalise a half-Fourier loading matrix in real space.
 
@@ -1800,37 +1792,54 @@ def _diagonalize_latent_covariance(B, block_assignment=None):
     return R, np.maximum(s, 0.0)
 
 
-def _orthonormal_basis_aligned_with(W_half, U_real, volume_shape, pc_mask_assignment=None):
-    """The orthonormal basis of the span of ``W_half`` closest to the orthonormal basis ``U_real``.
+def _fold_span_bases(W_half, U_real, volume_shape, pc_mask_assignment=None):
+    """Two bases of the span of ``W_half`` (loadings fitted without a fold), against the basis ``U_real``.
 
-    Returns ``(to_basis, cosines, overlap)``: ``W_half @ to_basis`` is orthonormal (same convention
-    as :func:`_orthonormalize_W_to_basis`) and, among the orthonormal bases of that span, the
-    nearest to ``U_real`` in the least-squares sense (orthogonal Procrustes: the polar factor of
-    the Gram matrix between the two bases). ``cosines`` are the cosines of the principal angles
-    between the two spans. ``overlap[j, m]`` is the inner product of vector ``j`` of that basis with
-    vector ``m`` of ``U_real``, so a volume with coordinates ``y`` in the basis has coordinates
-    ``overlap.T @ y`` along ``U_real``. With mask groups the alignment is done group by group, so
-    that components of different groups are not mixed.
+    Returns ``(projected, aligned, cosines)``; the first two are half-Fourier ``(half_vol, q)``
+    arrays like ``W_half``:
+
+    - ``projected[:, m]`` is the orthogonal projection of component ``m`` of ``U_real`` on the
+      span of ``W_half``: the part of that component the loadings fitted without the fold can
+      represent.
+    - ``aligned`` is the orthonormal basis of the span nearest to ``U_real`` in the least-squares
+      sense (orthogonal Procrustes: the polar factor of the Gram matrix between the two bases).
+    - ``cosines`` are the cosines of the principal angles between the two spans.
+
+    Both bases are combinations of the orthonormal basis of the span that the SVD returns, never
+    ``W_half`` divided by its singular values, so a component that the fit switched off (singular
+    value near zero) does not turn rounding errors into a direction. With mask groups everything is
+    done group by group, so that components of different groups are not mixed. ``U_real`` is
+    orthonormal in the convention of :func:`_orthonormalize_W_to_basis`. See
+    docs/math/ppca_crossfit.md.
     """
     if pc_mask_assignment is None:
-        own_real, s_own, Vt_own = _orthonormalize_W_to_basis(W_half, volume_shape)
+        own_real, _, _ = _orthonormalize_W_to_basis(W_half, volume_shape)
         groups = [np.arange(own_real.shape[0])]
     else:
-        own_real, s_own, Vt_own = _orthonormalize_W_to_basis_multimask(W_half, volume_shape, pc_mask_assignment)
+        own_real, _, _ = _orthonormalize_W_to_basis_multimask(W_half, volume_shape, pc_mask_assignment)
         assignment = np.asarray(pc_mask_assignment)
         groups = [np.where(assignment == group)[0] for group in np.unique(assignment)]
     q = own_real.shape[0]
-    # W = own diag(sqrt(s_own)) Vt_own, so own = W to_own.
-    to_own = np.asarray(Vt_own, dtype=np.float64).T / np.sqrt(np.maximum(np.asarray(s_own, dtype=np.float64), 1e-30))
-    gram = np.asarray(own_real, dtype=np.float64).reshape(q, -1) @ np.asarray(U_real, dtype=np.float64).reshape(q, -1).T
+    own = np.asarray(own_real, dtype=np.float32).reshape(q, -1)
+    gram = own.astype(np.float64) @ np.asarray(U_real, dtype=np.float64).reshape(q, -1).T
     gram *= float(np.prod(volume_shape))  # orthonormal bases have real-space norm 1 / sqrt(volume size)
+    within_groups = np.zeros((q, q))
     rotation = np.zeros((q, q))
     cosines = np.zeros(q)
     for group in groups:
-        left, singular_values, right_t = np.linalg.svd(gram[np.ix_(group, group)])
-        rotation[np.ix_(group, group)] = left @ right_t
+        block = np.ix_(group, group)
+        within_groups[block] = gram[block]
+        left, singular_values, right_t = np.linalg.svd(gram[block])
+        rotation[block] = left @ right_t
         cosines[group] = singular_values
-    return to_own @ rotation, cosines, rotation.T @ gram
+
+    def half_fourier(coefficients):
+        # Column m of the result is the volume sum_i coefficients[i, m] own_i.
+        volumes = (coefficients.T.astype(np.float32) @ own).reshape(q, *volume_shape)
+        return np.asarray(ftu.get_dft3_real(jnp.asarray(volumes))).reshape(q, -1).T
+
+    # The projection of U_m on the span is sum_i own_i <own_i, U_m>.
+    return half_fourier(within_groups), half_fourier(rotation), cosines
 
 
 def _crossfit_latent_model(
@@ -1856,42 +1865,43 @@ def _crossfit_latent_model(
     ``W = U diag(sqrt(s)) Vt`` with ``U`` orthonormal. The M-step returns the mode of ``W`` under
     its prior, which shrinks ``s``, and the images that selected the components over-state the
     variance along them. ``datasets_and_loadings`` pairs each set of images with loadings
-    re-estimated without them. Each of those loadings is replaced by the orthonormal basis of its
-    span closest to ``U`` (:func:`_orthonormal_basis_aligned_with`), which removes its own
-    shrinkage and gives all images the same latent coordinates. With these bases fixed, the
+    re-estimated without them. The latent coordinates of every image are those along ``U``; an image
+    is compared with the projection of ``U`` on the span of the loadings re-estimated without it
+    (:func:`_fold_span_bases`). Those loadings decide which part of each component the image is
+    compared with; their own scale (their shrinkage) does not enter. With these bases fixed, the
     maximum-likelihood covariance ``B`` of the coordinates has neither bias
     (:func:`_fit_latent_covariance`); with a contrast model the variance of the contrast prior
     ``N(1, s2)`` is estimated with it, and with ``learn_noise_scale`` the noise scale of the
     latent statistic (``info["noise_scale"]``). With ``B = R diag(s_refit) R^T`` the loadings become
-    ``(U R) diag(sqrt(s_refit))``, and likewise for each re-estimated basis.
-    See docs/math/ppca_crossfit.md.
+    ``(U R) diag(sqrt(s_refit))``. See docs/math/ppca_crossfit.md.
 
-    Returns ``(W_half, crossfit_loadings, info)``: the refitted loadings, the refitted loadings of
-    each entry of ``datasets_and_loadings`` (same latent coordinates), and a summary.
+    Returns ``(W_half, posterior_loadings, fold_loadings, info)``: the refitted loadings; for each
+    entry of ``datasets_and_loadings``, the refitted loadings projected on the span of its loadings
+    (what its images are scored with, in the latent coordinates of ``W_half``); the orthonormal
+    basis of that span nearest to ``U``, turned into loadings the same way (the re-estimated
+    components themselves, for diagnostics); and a summary.
     """
     if pc_mask_assignment is None:
         U_real, s_fit, _ = _orthonormalize_W_to_basis(W_half, volume_shape)
     else:
         U_real, s_fit, _ = _orthonormalize_W_to_basis_multimask(W_half, volume_shape, pc_mask_assignment)
     q = U_real.shape[0]
-    to_bases, cosines, overlaps = zip(
+    projected, aligned, cosines = zip(
         *(
-            _orthonormal_basis_aligned_with(loadings, U_real, volume_shape, pc_mask_assignment)
+            _fold_span_bases(loadings, U_real, volume_shape, pc_mask_assignment)
             for _, loadings in datasets_and_loadings
         )
     )
-    # The small changes of basis are done on the host: the device matrix product may run in a
-    # reduced precision (TF32 on A100), which shows as a 1e-4 loss of orthonormality.
     parts = [
         _latent_statistics(
             dataset,
             mean_for_slicing,
-            jnp.asarray(np.asarray(loadings) @ to_basis.astype(np.float32)),
+            jnp.asarray(basis),
             batch_size,
             disc_type_mean=disc_type_mean,
             disc_type=disc_type,
         )
-        for (dataset, loadings), to_basis in zip(datasets_and_loadings, to_bases)
+        for (dataset, _), basis in zip(datasets_and_loadings, projected)
     ]
     stats = {name: np.concatenate([part[name] for part in parts], axis=0) for name in parts[0]}
     fit = _fit_latent_covariance(
@@ -1911,12 +1921,12 @@ def _crossfit_latent_model(
     rotated = np.einsum("kxyz,kj->jxyz", np.asarray(U_real), R.astype(np.float32))
     rotated = rotated * np.sqrt(s_refit).astype(np.float32)[:, None, None, None]
     W_refit = ftu.get_dft3_real(jnp.asarray(rotated)).reshape(q, -1).T
-    # An orthonormal basis V becomes the loadings (V R) diag(sqrt(s_refit)).
-    to_loadings = R * np.sqrt(s_refit)[None, :]
-    crossfit_loadings = [
-        jnp.asarray(np.asarray(loadings) @ (to_basis @ to_loadings).astype(np.float32))
-        for (_, loadings), to_basis in zip(datasets_and_loadings, to_bases)
-    ]
+    # A basis V in the coordinates of U becomes the loadings (V R) diag(sqrt(s_refit)). The small
+    # changes of basis are done on the host: the device matrix product may run in a reduced
+    # precision (TF32 on A100), which shows as a 1e-4 loss of orthonormality.
+    to_loadings = (R * np.sqrt(s_refit)[None, :]).astype(np.float32)
+    posterior_loadings = [jnp.asarray(np.asarray(basis) @ to_loadings) for basis in projected]
+    fold_loadings = [jnp.asarray(np.asarray(basis) @ to_loadings) for basis in aligned]
     info = {
         "n_images": int(stats["H"].shape[0]),
         "n_iterations": int(fit.n_iterations),
@@ -1928,11 +1938,8 @@ def _crossfit_latent_model(
         # Cosines of the principal angles between the span of each re-estimated loadings and that
         # of the loadings fitted on every image.
         "subspace_cosines": np.stack(cosines),
-        # For each re-estimated basis ``V R``: the map from coordinates in it to the coordinates of
-        # the same volume along the basis ``U R`` of the returned loadings (orthogonal projection).
-        "to_joint_coordinates": np.stack([R.T @ overlap.T @ R for overlap in overlaps]),
     }
-    return W_refit, crossfit_loadings, info
+    return W_refit, posterior_loadings, fold_loadings, info
 
 
 def _update_noise_from_residuals(halfset_datasets, residual_power_sum, n_images_total, image_shape, ema_alpha, iter_i):
@@ -2071,7 +2078,8 @@ def EM(
             contrast prior are then the maximum-likelihood ones of ``crossfit_images``, each
             under the loadings fitted without its half-set (:func:`_crossfit_latent_model`), and
             the returned posteriors of every image are an E-step under that model with the
-            loadings fitted without its half-set. Costs about one more EM run.
+            returned loadings projected on the span of the loadings fitted without its half-set.
+            Costs about one more EM run.
         crossfit_folds: Number of folds of the cross-fit. With the default 2 the folds are the
             half-sets, as described above. With more, each half-set is split at random into that
             many parts (:func:`_crossfit_folds`) and "without its half-set" becomes "without its
@@ -2574,7 +2582,7 @@ def EM(
             del other_images
         # Latent covariance and contrast prior: fold k of the chosen images under the loadings
         # fitted without fold k.
-        W, crossfit_loadings, crossfit_info = _crossfit_latent_model(
+        W, posterior_loadings, fold_loadings, crossfit_info = _crossfit_latent_model(
             list(zip(covariance_datasets, loadings_without_fold)),
             mean_for_slicing,
             W,
@@ -2589,23 +2597,24 @@ def EM(
         if crossfit_info["contrast_variance"] is not None:
             contrast_kwargs.update(contrast_mean=1.0, contrast_variance=crossfit_info["contrast_variance"])
         n_diag_shells = _n_loading_covariance_shells(experiment_dataset.image_shape)
-        diag_stats = _component_shell_statistics(list(crossfit_loadings), volume_shape, n_diag_shells)
+        diag_stats = _component_shell_statistics(list(fold_loadings), volume_shape, n_diag_shells)
         crossfit_info["component_fold_power"] = diag_stats["power"]
         if "fsc" in diag_stats:
             crossfit_info["component_fsc"] = diag_stats["fsc"]
         crossfit_info["component_power"] = _component_shell_statistics([W], volume_shape, n_diag_shells)["power"][0]
         crossfit_info["pc_prior"] = pc_prior
         crossfit_info["pc_prior_shells"] = pc_prior_shells
-        # Posterior of every image under that model, again with the loadings fitted without
-        # its fold, in the coordinates of the returned loadings. The loadings are taken as
-        # known here: they do not depend on the image, so averaging over their posterior adds no
-        # first-order term (docs/math/ppca_crossfit.md).
+        # Posterior of every image under that model, in the latent coordinates of the returned
+        # loadings, each image compared with their projection on the span of the loadings fitted
+        # without its fold. The loadings are taken as known here: they do not depend on the
+        # image, so averaging over their posterior adds no first-order term
+        # (docs/math/ppca_crossfit.md).
         em_order = np.concatenate(halfset_images)
         row_of_image = np.full(int(em_order.max()) + 1, -1, dtype=np.int64)
         row_of_image[em_order] = np.arange(em_order.size)
         fold_of_image = np.full(row_of_image.size, -1, dtype=np.int32)
         parts, rows = [], []
-        for k, (fold, loadings) in enumerate(zip(folds, crossfit_loadings)):
+        for k, (fold, loadings) in enumerate(zip(folds, posterior_loadings)):
             if len(folds) == 2:
                 fold_images, dataset = halfset_images[k], halfset_datasets[k]
             else:
@@ -2643,7 +2652,6 @@ def EM(
         expected_zs = in_em_order("mean")
         second_moment_zs = in_em_order("second_moment")
         crossfit_info.update(n_folds=len(folds), fold_of_image=fold_of_image)
-        crossfit_fold_of_row = fold_of_image[em_order]
         posterior_info = {
             "mean_c": in_em_order("mean_c", np.float32),
             "likelihood_mean": in_em_order("likelihood_mean"),
@@ -2690,35 +2698,6 @@ def EM(
         posterior_info["likelihood_mean"], posterior_info["likelihood_precision"] = _rotate_posteriors_to_basis(
             posterior_info["likelihood_mean"], posterior_info["likelihood_precision"], Vt
         )
-    if posterior_info is not None and posterior_info.get("crossfit") is not None:
-        # The same maps for the returned coordinates: with W = (U R) diag(sqrt(s_refit)) the returned
-        # basis is (U R) T and the saved coordinates y of a fold are T^T times those in its own basis.
-        crossfit_info = posterior_info["crossfit"]
-        T = (
-            np.sqrt(crossfit_info["s_refit"])[:, None]
-            * np.asarray(Vt, dtype=np.float64).T
-            / np.sqrt(np.maximum(np.asarray(S_squared, dtype=np.float64), 1e-30))[None, :]
-        )
-        to_stored = np.einsum("ba,fbc,cd->fad", T, crossfit_info.pop("to_joint_coordinates"), T)
-        crossfit_info["fold_to_stored_coordinates"] = to_stored
-        # The posterior of an image is that of its volume under the loadings fitted without its fold,
-        # a volume in their span. What is returned is the posterior of the coordinates of that volume
-        # along the returned basis: a linear map of a Gaussian (docs/math/ppca_crossfit.md).
-        root_S = np.sqrt(np.maximum(np.asarray(S_squared, dtype=np.float64), 1e-30))
-        # Returned coordinates are those of the basis divided by sqrt(S).
-        maps = to_stored * root_S[None, None, :] / root_S[None, :, None]
-        expected_zs, second_moment_zs = _map_posteriors(expected_zs, second_moment_zs, maps[crossfit_fold_of_row])
-        inverse_maps = np.linalg.inv(maps)[crossfit_fold_of_row]
-        posterior_info["likelihood_mean"] = np.einsum(
-            "nab,nb->na", maps[crossfit_fold_of_row], np.asarray(posterior_info["likelihood_mean"], dtype=np.float64)
-        ).astype(np.float32)
-        # A precision P of coordinates y becomes M^-T P M^-1 for the coordinates M y.
-        posterior_info["likelihood_precision"] = np.einsum(
-            "nba,nbc,ncd->nad",
-            inverse_maps,
-            np.asarray(posterior_info["likelihood_precision"], dtype=np.float64),
-            inverse_maps,
-        ).astype(np.float32)
     q_out = U_real.shape[0]
     U_half_F = ftu.get_dft3_real(jnp.array(U_real))  # (q, *half_vs)
     U = U_half_F.reshape(q_out, -1).T  # (half_vol, q)

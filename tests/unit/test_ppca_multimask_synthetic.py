@@ -540,9 +540,7 @@ class TestMultiMaskRibosembly:
         # Cosines between the span of that fit and the joint one, as the cross-fit reports them.
         (W_joint,) = joint_loadings
         U_joint_real, S_joint, _ = ppca_module._orthonormalize_W_to_basis(W_joint, ribosembly_data["vol_shape"])
-        _, cosines, _ = ppca_module._orthonormal_basis_aligned_with(
-            W_without_0, U_joint_real, ribosembly_data["vol_shape"]
-        )
+        _, _, cosines = ppca_module._fold_span_bases(W_without_0, U_joint_real, ribosembly_data["vol_shape"])
         np.testing.assert_allclose(np.sort(cosines), np.sort(info["crossfit"]["subspace_cosines"][0]), atol=2e-3)
 
         crossfit = info["crossfit"]

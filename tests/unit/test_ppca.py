@@ -1341,7 +1341,7 @@ def test_latent_posteriors_return_the_likelihood_of_the_latent_at_the_posterior_
         np.testing.assert_allclose(gradient, 0.0, atol=1e-6)
 
 
-def test_orthonormal_basis_aligned_with_removes_scale_and_mixing_of_the_loadings():
+def test_fold_span_bases_project_the_stored_basis_on_the_span_and_align_an_orthonormal_basis_of_it():
     from recovar.ppca import ppca as ppca_impl
 
     rng = np.random.default_rng(5)
@@ -1354,38 +1354,74 @@ def test_orthonormal_basis_aligned_with_removes_scale_and_mixing_of_the_loadings
         volumes = ppca_impl.ftu.get_idft3_real(jnp.asarray(np.asarray(loadings).T.reshape(q, 4, 4, 3)), volume_shape)
         return np.asarray(volumes, dtype=np.float64).reshape(q, -1)
 
+    def projection_on(span, vectors):
+        return (span.T @ np.linalg.lstsq(span.T, vectors.T, rcond=None)[0]).T
+
     volumes = rng.normal(size=(q, *volume_shape))
     U_real, _, _ = ppca_impl._orthonormalize_W_to_basis(half_fourier(volumes), volume_shape)
     U = U_real.reshape(q, -1).astype(np.float64)
+    atol = 1e-5 * np.abs(U).max()
 
-    # Same span, other scale and mixing of the components: the basis found is U itself.
+    # Same span, other scale and mixing of the components: both bases are U itself.
     mixing = rng.normal(size=(q, q)) + 3.0 * np.eye(q)
     W_mixed = half_fourier(np.einsum("kxyz,kj->jxyz", U_real, mixing))
-    to_basis, cosines, overlap = ppca_impl._orthonormal_basis_aligned_with(W_mixed, U_real, volume_shape)
-    np.testing.assert_allclose(real_space(W_mixed @ to_basis), U, atol=1e-5 * np.abs(U).max())
+    projected, aligned, cosines = ppca_impl._fold_span_bases(W_mixed, U_real, volume_shape)
+    np.testing.assert_allclose(real_space(projected), U, atol=atol)
+    np.testing.assert_allclose(real_space(aligned), U, atol=atol)
     np.testing.assert_allclose(cosines, 1.0, atol=1e-5)
-    np.testing.assert_allclose(overlap, np.eye(q), atol=1e-5)
 
-    # Another span: orthonormal, in that span, and no other orthonormal basis of it is nearer to U.
-    W_other = half_fourier(volumes + 0.5 * rng.normal(size=volumes.shape))
-    to_basis, cosines, overlap = ppca_impl._orthonormal_basis_aligned_with(W_other, U_real, volume_shape)
-    basis = real_space(W_other @ to_basis)
+    # Another span. The projection of each component on it, computed here by least squares.
+    W_other_real = volumes + 0.5 * rng.normal(size=volumes.shape)
+    span = W_other_real.reshape(q, -1)
+    projected, aligned, cosines = ppca_impl._fold_span_bases(half_fourier(W_other_real), U_real, volume_shape)
+    np.testing.assert_allclose(real_space(projected), projection_on(span, U), atol=atol)
+    # The aligned basis is orthonormal, in the span, and no other orthonormal basis of it is nearer to U.
+    basis = real_space(aligned)
     np.testing.assert_allclose(64 * basis @ basis.T, np.eye(q), atol=1e-5)
-    # overlap[j, m] = <basis j, U m>: symmetric for the nearest basis, with the cosines as eigenvalues.
-    np.testing.assert_allclose(overlap, 64 * basis @ U.T, atol=1e-5)
+    np.testing.assert_allclose(projection_on(span, basis), basis, atol=atol)
+    # overlap[j, m] = <basis j, U m>: symmetric for the nearest basis, with the cosines as eigenvalues,
+    # and the projection of U m is sum_j basis_j overlap[j, m].
+    overlap = 64 * basis @ U.T
     np.testing.assert_allclose(overlap, overlap.T, atol=1e-5)
     np.testing.assert_allclose(np.sort(np.linalg.eigvalsh(0.5 * (overlap + overlap.T))), np.sort(cosines), atol=1e-5)
+    np.testing.assert_allclose(real_space(projected), overlap.T @ basis, atol=atol)
     assert np.all(cosines < 0.999) and np.all(cosines > 0.3)
     distance = np.linalg.norm(basis - U)
     for _ in range(20):
         rotation = np.linalg.qr(np.eye(q) + 0.1 * rng.normal(size=(q, q)))[0]
         assert np.linalg.norm(rotation @ basis - U) >= distance - 1e-9
 
-    # Mask groups: the components of a group stay in the span of that group's loadings.
+    # A span that misses one component: that component projects to zero, the others to themselves.
+    outside = rng.normal(size=(1, *volume_shape)).reshape(1, -1)
+    outside -= (64 * outside @ U.T) @ U
+    W_missing = np.concatenate([(U[:2].T @ mixing[:2, :2]).T, outside]).reshape(q, *volume_shape)
+    projected, _, cosines = ppca_impl._fold_span_bases(half_fourier(W_missing), U_real, volume_shape)
+    np.testing.assert_allclose(real_space(projected)[:2], U[:2], atol=atol)
+    np.testing.assert_allclose(real_space(projected)[2], 0.0, atol=atol)
+    np.testing.assert_allclose(np.sort(cosines), [0.0, 1.0, 1.0], atol=1e-5)
+
+    # A component that the fit switched off (singular value 1e-9 of the others, below single
+    # precision): the SVD returns some unit vector for it, orthogonal to the other two. Both bases
+    # are still combinations of that orthonormal basis: the aligned one is orthonormal, every
+    # projection has norm at most one, and what is left of U is orthogonal to the two components
+    # that are still there. Dividing the loadings by their singular values would amplify rounding.
+    W_off_real = W_other_real.copy()
+    W_off_real[2] *= 1e-9
+    projected, aligned, _ = ppca_impl._fold_span_bases(half_fourier(W_off_real), U_real, volume_shape)
+    basis = real_space(aligned)
+    np.testing.assert_allclose(64 * basis @ basis.T, np.eye(q), atol=1e-4)
+    assert np.all(64 * np.sum(real_space(projected) ** 2, axis=1) <= 1.0 + 1e-4)
+    residual = U - real_space(projected)
+    unit_span = span[:2] / np.sqrt(64 * np.sum(span[:2] ** 2, axis=1))[:, None]
+    np.testing.assert_allclose(64 * residual @ unit_span.T, 0.0, atol=1e-4)
+
+    # Mask groups: a component is projected on the span of its own group's loadings only.
     assignment = np.array([0, 1, 1])
     U_groups, _, _ = ppca_impl._orthonormalize_W_to_basis_multimask(half_fourier(volumes), volume_shape, assignment)
-    to_basis, _, _ = ppca_impl._orthonormal_basis_aligned_with(W_other, U_groups, volume_shape, assignment)
-    assert to_basis[0, 1] == 0.0 and to_basis[0, 2] == 0.0 and to_basis[1, 0] == 0.0 and to_basis[2, 0] == 0.0
+    projected, aligned, _ = ppca_impl._fold_span_bases(half_fourier(W_other_real), U_groups, volume_shape, assignment)
+    for group in (np.array([0]), np.array([1, 2])):
+        for vectors in (real_space(projected)[group], real_space(aligned)[group]):
+            np.testing.assert_allclose(projection_on(span[group], vectors), vectors, atol=atol)
 
 
 def _crossfit_em_fixture(monkeypatch, n_images=10):
@@ -1527,38 +1563,39 @@ def test_em_crossfit_uses_for_each_image_the_loadings_fitted_without_its_half_se
     coefficients = np.linalg.lstsq(U_out, W_step, rcond=None)[0]
     np.testing.assert_allclose(U_out @ coefficients, W_step, atol=1e-3 * np.abs(W_step).max())
 
-    # The latent covariance is fitted on the chosen images. Those of half-set k come with an
-    # orthonormal basis of the span of the loadings without half-set k.
+    # The latent covariance is fitted on the chosen images. Those of half-set k are compared with the
+    # projection of the joint orthonormal basis on the span of the loadings without half-set k.
     np.testing.assert_array_equal(seen["statistics"][0]["images"], [2])
     np.testing.assert_array_equal(seen["statistics"][1]["images"], [3, 7])
     assert seen["n_statistics"] == 3
     assert seen["B_init"].shape == (2, 2) and np.count_nonzero(seen["B_init"] - np.diag(np.diag(seen["B_init"]))) == 0
     assert seen["fit_kwargs"]["learn_contrast_prior"] is True
+    U_joint, _, _ = ppca_impl._orthonormalize_W_to_basis(W_step, (4, 4, 4))
+    U_joint = U_joint.reshape(2, -1).astype(np.float64)
+
+    def projection_on(span, vectors):
+        return (span.T @ np.linalg.lstsq(span.T, vectors.T, rcond=None)[0]).T
+
     for k in range(2):
-        basis = real_space(seen["statistics"][k]["loadings"])
-        np.testing.assert_allclose(64 * basis @ basis.T, np.eye(2), atol=1e-4)
         without = real_space(seen["W_without"][k])
         np.testing.assert_allclose(
-            np.linalg.lstsq(without.T, basis.T, rcond=None)[0].T @ without, basis, atol=1e-4 * np.abs(basis).max()
+            real_space(seen["statistics"][k]["loadings"]),
+            projection_on(without, U_joint),
+            atol=1e-4 * np.abs(U_joint).max(),
         )
 
-    # The posteriors of half-set k are an E-step with that basis turned into loadings by the
-    # fitted covariance (basis @ C with C C^T = B, the same C as for the joint loadings), with the
-    # loadings taken as known.
+    # The posteriors of half-set k are an E-step with the returned loadings projected on the span
+    # of the loadings without half-set k, taken as known.
+    joint = real_space(W_out)
     for k in range(2):
         np.testing.assert_array_equal(seen["posteriors"][k]["images"], [[0, 2, 4, 6, 8], [1, 3, 5, 7, 9]][k])
         assert seen["posteriors"][k]["kwargs"]["loading_cov_shell"] is None
         assert seen["posteriors"][k]["kwargs"]["contrast_mode"] == "none"
-        basis = real_space(seen["statistics"][k]["loadings"])
-        to_loadings = 64 * basis @ real_space(seen["posteriors"][k]["loadings"]).T
-        np.testing.assert_allclose(basis.T @ to_loadings, real_space(seen["posteriors"][k]["loadings"]).T, atol=1e-4)
-        np.testing.assert_allclose(to_loadings @ to_loadings.T, B_crossfit, rtol=1e-3, atol=1e-3)
-        # ... and the bases are aligned with that of the joint loadings: same map to the loadings.
-        joint_basis = real_space(W_out).T @ np.linalg.inv(to_loadings)
-        np.testing.assert_allclose(64 * joint_basis.T @ joint_basis, np.eye(2), atol=1e-3)
-        overlap = 64 * basis @ joint_basis
-        np.testing.assert_allclose(overlap, overlap.T, atol=1e-3)
-        assert np.all(np.linalg.eigvalsh(0.5 * (overlap + overlap.T)) > 0.5)
+        loadings = real_space(seen["posteriors"][k]["loadings"])
+        without = real_space(seen["W_without"][k])
+        np.testing.assert_allclose(loadings, projection_on(without, joint), atol=1e-4 * np.abs(joint).max())
+        # ... which are not the returned loadings themselves: the two spans differ.
+        assert np.abs(loadings - joint).max() > 1e-2 * np.abs(joint).max()
     np.testing.assert_allclose(np.min(posterior_info["crossfit"]["subspace_cosines"], axis=1) < 0.999, True)
     assert posterior_info["crossfit"]["n_iterations"] == 7 and posterior_info["crossfit"]["n_images"] == 3
     assert posterior_info["crossfit"]["contrast_variance"] is None
@@ -1566,47 +1603,23 @@ def test_em_crossfit_uses_for_each_image_the_loadings_fitted_without_its_half_se
     assert posterior_info["crossfit"]["n_folds"] == 2
     np.testing.assert_array_equal(posterior_info["crossfit"]["fold_of_image"], np.arange(10) % 2)
 
-    # fold_to_stored_coordinates[k] turns the saved coordinates of a volume of fold k (in the basis of
-    # the loadings without fold k) into those of its projection on the returned basis.
-    # W = U diag(sqrt(S)) Vt, and the saved coordinates of loading coordinates z are diag(sqrt(S)) Vt z.
-    root_S = np.sqrt(np.asarray(S, dtype=np.float64))
-    Vt_out = 64 * real_space(U_out) @ real_space(W_out).T / root_S[:, None]
-    saved_coordinates = np.array([0.3, -1.2])
-    for k in range(2):
-        fold_basis = real_space(seen["posteriors"][k]["loadings"]).T @ Vt_out.T / root_S[None, :]
-        np.testing.assert_allclose(64 * fold_basis.T @ fold_basis, np.eye(2), atol=1e-3)
-        np.testing.assert_allclose(
-            posterior_info["crossfit"]["fold_to_stored_coordinates"][k] @ saved_coordinates,
-            64 * real_space(U_out) @ (fold_basis @ saved_coordinates),
-            atol=1e-3,
-        )
-
-    # Returned per-image arrays are in the coordinates of (U, S), for the projection on U of the
-    # volume that the loadings without the image's fold give: U diag(sqrt(S)) z' = U U^T W_fold z.
+    # Returned per-image arrays are in the coordinates of (U, S): the posteriors are in the latent
+    # coordinates of the returned loadings, U diag(sqrt(S)) z' = W z, whichever fold scored the image.
     assert expected_zs.shape == (10, 2) and second_moment_zs.shape == (10, 2, 2)
+    root_S = np.sqrt(np.asarray(S, dtype=np.float64))
     stored_basis = real_space(U_out)
 
-    def stored_coordinates(fold, z):
-        return 64 * stored_basis @ (real_space(seen["posteriors"][fold]["loadings"]).T @ np.array(z))
+    def stored_coordinates(z):
+        return 64 * stored_basis @ (joint.T @ np.array(z))
 
-    tolerance = 1e-3 * np.abs(stored_coordinates(0, [-1.0, 0.5])).max()
-    np.testing.assert_allclose(root_S * expected_zs[0], stored_coordinates(0, [-1.0, 0.5]), atol=tolerance)
+    tolerance = 1e-3 * np.abs(stored_coordinates([-1.0, 0.5])).max()
+    for row in (0, 9):
+        np.testing.assert_allclose(root_S * expected_zs[row], stored_coordinates([-1.0, 0.5]), atol=tolerance)
+        # The second moment rotates like the mean (2 I in the loading coordinates).
+        np.testing.assert_allclose(second_moment_zs[row], 2.0 * np.eye(2), atol=1e-4)
     np.testing.assert_allclose(
-        root_S * posterior_info["likelihood_mean"][-1], stored_coordinates(1, [4.0, -2.0]), atol=4 * tolerance
+        root_S * posterior_info["likelihood_mean"][-1], stored_coordinates([4.0, -2.0]), atol=4 * tolerance
     )
-    # ... which is not the volume itself: the two spans differ.
-    assert (
-        np.abs(root_S * expected_zs[0] - 64 * stored_basis @ (real_space(W_out).T @ [-1.0, 0.5])).max() > 10 * tolerance
-    )
-    # The second moment follows the same linear map as the mean (2 I in the loading coordinates).
-    for row, fold in ((0, 0), (9, 1)):
-        to_stored = posterior_info["crossfit"]["fold_to_stored_coordinates"][fold] * root_S[None, :]
-        np.testing.assert_allclose(
-            root_S[:, None] * second_moment_zs[row] * root_S[None, :],
-            2.0 * to_stored @ Vt_out @ Vt_out.T @ to_stored.T,
-            rtol=1e-3,
-            atol=1e-3 * np.max(root_S) ** 2,
-        )
     # A precision P of z gives the quadratic form z^T P z, which the change of coordinates keeps.
     z_new = expected_zs[0].astype(np.float64)
     np.testing.assert_allclose(
@@ -1661,7 +1674,7 @@ def test_em_crossfit_with_more_folds_scores_each_image_without_its_fold(monkeypa
     # The per-image outputs are in the order of the EM: one half-set after the other.
     em_order = np.concatenate([np.arange(0, n_images, 2), np.arange(1, n_images, 2)])
     np.testing.assert_allclose(posterior_info["mean_c"], 0.75 + 0.01 * em_order, rtol=1e-6)
-    assert posterior_info["crossfit"]["fold_to_stored_coordinates"].shape == (3, 2, 2)
+    assert posterior_info["crossfit"]["subspace_cosines"].shape == (3, 2)
 
 
 def test_em_crossfit_refuses_fewer_than_two_folds_or_more_folds_than_particles(monkeypatch):
