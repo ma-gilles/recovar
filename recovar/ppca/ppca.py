@@ -2116,6 +2116,8 @@ def EM(
         raise ValueError(f"pc_prior must be 'shared' or 'ml', not {pc_prior!r}")
     if pc_prior == "ml" and not loading_uncertainty:
         raise ValueError("pc_prior='ml' needs loading_uncertainty: its update uses the posterior covariance of W")
+    if pc_prior == "ml" and (projcov_every > 0 or refitb_every > 0):
+        raise ValueError("pc_prior='ml' cannot be combined with the projected-covariance or RefitB rotations of W")
     covariance_datasets = None
     if crossfit_images is not None:
         if fit_datasets is not None:
@@ -2210,6 +2212,9 @@ def EM(
     loading_cov_shell = None
     pc_prior_shells = None
     pc_prior_floor = None
+    # The prior the fit starts from: the fits without a half-set of the cross-fit start from it too,
+    # not from the per-component prior learned here on all images.
+    W_prior_initial = W_prior
     for iter_i in range(EM_iter):
         # Contrast warmup: skip contrast for first few iters when random W
         # makes H >> I and causes contrast to collapse to the grid boundary.
@@ -2549,7 +2554,7 @@ def EM(
                     experiment_dataset,
                     mean_estimate_raw,
                     W_initial,
-                    W_prior,
+                    W_prior_initial,
                     fit_datasets=other_images,
                     **fit_arguments,
                 )[2]

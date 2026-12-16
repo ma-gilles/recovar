@@ -845,6 +845,118 @@ def test_em_loading_uncertainty_learns_the_contrast_prior_and_does_not_rescale(m
     np.testing.assert_allclose(np.abs(np.asarray(W)), 1.0, atol=1e-5)
 
 
+def _half_volume_shells(ppca_impl, volume_shape, n_shells):
+    radius = ppca_impl.ftu.get_grid_of_radial_distances(volume_shape).astype(np.float32).reshape(1, -1)
+    half = np.asarray(ppca_impl.ftu.full_volume_to_half_volume(jnp.asarray(radius), volume_shape)).real.reshape(-1)
+    return np.clip(np.round(half).astype(int), 0, n_shells - 1)
+
+
+def test_per_component_shell_prior_is_the_posterior_second_moment_of_each_component_per_shell():
+    from recovar.ppca import ppca as ppca_impl
+
+    volume_shape, q, n_shells = (4, 4, 4), 2, 5
+    rng = np.random.default_rng(3)
+    W = (rng.normal(size=(48, q)) + 1j * rng.normal(size=(48, q))).astype(np.complex64)
+    W[:, 1] *= 0.1
+    cov = np.zeros((n_shells, q, q), dtype=np.float32)
+    cov[:, 0, 0], cov[:, 1, 1], cov[:, 0, 1], cov[:, 1, 0] = 0.5, 0.25, 0.1, 0.1
+    floor = np.zeros(n_shells)
+    floor[3] = 7.0
+
+    prior, tau2 = ppca_impl._per_component_shell_prior(jnp.asarray(W), jnp.asarray(cov), volume_shape, floor)
+
+    shell = _half_volume_shells(ppca_impl, volume_shape, n_shells)
+    expected = np.zeros((q, n_shells))
+    for s in range(n_shells):
+        if np.any(shell == s):
+            expected[:, s] = np.mean(np.abs(W[shell == s]) ** 2, axis=0)
+    expected += np.array([0.5, 0.25])[:, None]
+    expected = np.maximum(expected, floor[None, :])
+    np.testing.assert_allclose(tau2, expected, rtol=1e-5)
+    # Each component's variance differs: the weak component gets the smaller one.
+    assert np.all(tau2[1, :3] < tau2[0, :3])
+    # The full-volume prior holds each voxel's shell value, for every component.
+    full_shell = np.clip(
+        np.round(np.asarray(ppca_impl.ftu.get_grid_of_radial_distances(volume_shape)).reshape(-1)).astype(int),
+        0,
+        n_shells - 1,
+    )
+    assert prior.shape == (64, q)
+    np.testing.assert_allclose(prior, tau2[:, full_shell].T, rtol=1e-6)
+
+
+def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fits_start_from_the_initial_prior(
+    monkeypatch,
+):
+    ppca_impl, dataset, W_initial, W_step, _, seen = _crossfit_em_fixture(monkeypatch)
+    n_shells = ppca_impl._n_loading_covariance_shells(dataset.image_shape)
+    cov = np.zeros((n_shells, 2, 2), dtype=np.float32)
+    cov[:, 0, 0], cov[:, 1, 1] = 0.5, 0.25
+    fitted_step = ppca_impl.EM_step_half
+    priors, fitted = [], []
+
+    def em_step_with_loading_covariance(halfset_datasets, mean, W, batch_size, W_prior, *args, **kwargs):
+        priors.append(np.asarray(W_prior))
+        outputs = fitted_step(halfset_datasets, mean, W, batch_size, W_prior, *args, **kwargs)
+        kwargs["extras_out"]["loading_cov_shell"] = jnp.asarray(cov)
+        fitted.append(np.asarray(outputs[0]))
+        return outputs
+
+    monkeypatch.setattr(ppca_impl, "EM_step_half", em_step_with_loading_covariance)
+    initial_prior = np.ones((64, 2), dtype=np.float32)
+    *_, posterior_info = ppca_impl.EM(
+        dataset,
+        np.zeros(64, dtype=np.complex64),
+        W_initial,
+        initial_prior,
+        EM_iter=3,
+        return_posterior_info=True,
+        crossfit_images=np.array([7, 2, 3]),
+        loading_uncertainty=True,
+        pc_prior="ml",
+        pc_prior_start=1,
+    )
+
+    # Joint fit, then one fit per half-set, three steps each.
+    assert len(priors) == 9
+    floor = 1e-6 * np.ones(n_shells)
+    for fit in range(3):
+        steps = range(3 * fit, 3 * fit + 3)
+        # Steps 0 and 1 use the prior the fit started from: the half-set fits start from the
+        # initial prior, not from the per-component prior learned on every image.
+        for step in list(steps)[:2]:
+            np.testing.assert_array_equal(priors[step], initial_prior)
+        # Step 2 uses the per-component prior learned from the M-step of step 1 of the same fit.
+        expected, _ = ppca_impl._per_component_shell_prior(
+            jnp.asarray(fitted[3 * fit + 1]), jnp.asarray(cov), dataset.volume_shape, floor
+        )
+        np.testing.assert_allclose(priors[3 * fit + 2], expected, rtol=1e-5)
+        assert not np.allclose(priors[3 * fit + 2][:, 0], priors[3 * fit + 2][:, 1])
+    crossfit = posterior_info["crossfit"]
+    assert crossfit["pc_prior"] == "ml"
+    assert crossfit["pc_prior_shells"].shape == (2, n_shells)
+    assert crossfit["component_fsc"].shape == (2, n_shells)
+    assert crossfit["component_fold_power"].shape == (2, 2, n_shells)
+    assert np.all(np.abs(crossfit["component_fsc"]) <= 1 + 1e-6)
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"pc_prior": "ml"}, "needs loading_uncertainty"),
+        ({"pc_prior": "ml", "loading_uncertainty": True, "refitb_every": 2}, "cannot be combined"),
+        ({"pc_prior": "per-component"}, "must be 'shared' or 'ml'"),
+    ],
+)
+def test_em_refuses_the_per_component_prior_without_its_requirements(monkeypatch, overrides, message):
+    ppca_impl, dataset, W_initial, *_ = _crossfit_em_fixture(monkeypatch)
+    with pytest.raises(ValueError, match=message):
+        ppca_impl.EM(
+            dataset, np.zeros(64, dtype=np.complex64), W_initial, np.ones((64, 2), dtype=np.float32), EM_iter=2,
+            **overrides,
+        )  # fmt: skip
+
+
 # ---------------------------------------------------------------------------
 # GPU tests – verify CPU/GPU numerical equivalence
 # ---------------------------------------------------------------------------
