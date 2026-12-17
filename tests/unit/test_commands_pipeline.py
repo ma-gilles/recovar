@@ -305,6 +305,18 @@ def test_pipeline_defaults_to_ppca_with_the_validated_options():
     assert vars(pipeline_cmd.resolve_estimator_defaults(args)) == vars(_resolved())
 
 
+def test_premultiplied_ctf_defaults_to_the_covariance_estimator():
+    """PPCA's model multiplies the images by the CTF once; premultiplied images collapsed its contrast to
+    E[c] = 0.003 (tilt-series GPU smoke test, 2026-12-16)."""
+    args = _resolved("--premultiplied-ctf")
+    assert args.use_ppca is False
+    assert args.ignore_zero_frequency is False
+    assert args.ppca_pc_prior == "shared"
+    assert _resolved("--premultiplied-ctf", "--no-use-ppca").use_ppca is False
+    with pytest.raises(ValueError, match="PPCA does not model premultiplied CTFs"):
+        _resolved("--premultiplied-ctf", "--use-ppca")
+
+
 def test_no_use_ppca_keeps_the_covariance_defaults():
     args = _resolved("--no-use-ppca")
     assert args.use_ppca is False

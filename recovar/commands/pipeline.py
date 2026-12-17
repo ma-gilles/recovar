@@ -372,12 +372,13 @@ def add_args(parser: argparse.ArgumentParser):
         "--use-ppca",
         dest="use_ppca",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=None,
         help="Estimate the principal components with probabilistic PCA fitted by EM (default; needs a CUDA "
         "GPU). Its defaults: --ppca-loading-uncertainty, --ppca-crossfit with --ppca-crossfit-noise-scale, "
         "--ppca-pc-prior ml, --ignore-zero-frequency, --ppca-em-iters 40, one latent dimension "
         "(--ppca-zdim). --no-use-ppca uses the covariance estimator, which stores the embeddings of every "
-        "--zdim and runs on the CPU too.",
+        "--zdim and runs on the CPU too. PPCA does not model premultiplied CTFs: with --premultiplied-ctf "
+        "the default is the covariance estimator.",
     )
     adv.add_argument(
         "--ppca-em-iters",
@@ -1689,9 +1690,22 @@ def resolve_estimator_defaults(args):
     model with its noise scale, one prior variance per component and shell, and the zero frequency
     ignored: the configuration validated against the covariance estimator on synthetic and real data
     (docs/guide/pipeline.md). The covariance estimator (``--no-use-ppca``) keeps the zero frequency and
-    has no PPCA options. Called at the start of :func:`standard_recovar_pipeline`; idempotent.
+    has no PPCA options. PPCA multiplies the model images by the CTF once, so it does not describe
+    images whose CTF is premultiplied (the covariance estimator does): with ``--premultiplied-ctf``
+    the estimator defaults to covariance, and ``--use-ppca`` is refused. Called at the start of
+    :func:`standard_recovar_pipeline`; idempotent.
     """
-    ppca = bool(getattr(args, "use_ppca", False))
+    premultiplied = bool(getattr(args, "premultiplied_ctf", False))
+    if getattr(args, "use_ppca", None) is None:
+        args.use_ppca = not premultiplied
+        if premultiplied:
+            logger.warning("PPCA does not model premultiplied CTFs: --premultiplied-ctf runs the covariance estimator")
+    elif args.use_ppca and premultiplied:
+        raise ValueError(
+            "PPCA does not model premultiplied CTFs (it multiplies the model images by the CTF once): "
+            "pass --no-use-ppca, or leave the estimator unset, with --premultiplied-ctf"
+        )
+    ppca = bool(args.use_ppca)
     defaults = (
         ("ignore_zero_frequency", lambda: ppca),
         ("ppca_loading_uncertainty", lambda: ppca),
