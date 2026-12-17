@@ -29,6 +29,7 @@
 - Performance regression tracking (per-GPU baselines)
 
 ### Changed
+- The pipeline's heterogeneity estimator is PPCA by default (cross-fitted latent model with its noise scale, variational E-step, one prior variance per component and shell, zero frequency ignored, 40 EM iterations, 10 components). `--no-use-ppca` selects the covariance estimator. PPCA needs a CUDA GPU and stores the embeddings of the `--zdim` values up to `--ppca-zdim` (the smaller ones are the leading marginals of the fit). See docs/guide/pipeline.md
 - Repository migrated from `heterogeneity_dev` to `recovar`
 - Documentation cleaned up for public use (no hardcoded paths)
 - Development branch is `dev` (not `main`)

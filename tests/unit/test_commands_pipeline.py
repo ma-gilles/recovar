@@ -283,8 +283,58 @@ def test_standard_pipeline_rejects_ppca_without_gpu(monkeypatch, tmp_path):
         use_ppca=True,
     )
 
-    with pytest.raises(ValueError, match="--use-ppca currently requires a CUDA GPU"):
+    with pytest.raises(ValueError, match="requires a CUDA GPU.*--no-use-ppca"):
         pipeline_cmd.standard_recovar_pipeline(args)
+
+
+def _resolved(*options):
+    args = _parser_with_pipeline_args().parse_args(["particles.star", "--mask", "sphere", *options])
+    return pipeline_cmd.resolve_estimator_defaults(args)
+
+
+def test_pipeline_defaults_to_ppca_with_the_validated_options():
+    args = _resolved()
+    assert args.use_ppca is True
+    assert args.ppca_loading_uncertainty is True
+    assert args.ppca_crossfit is True
+    assert args.ppca_crossfit_noise_scale is True
+    assert args.ppca_pc_prior == "ml"
+    assert args.ignore_zero_frequency is True
+    assert args.ppca_em_iters == 40
+    # Resolving twice changes nothing.
+    assert vars(pipeline_cmd.resolve_estimator_defaults(args)) == vars(_resolved())
+
+
+def test_no_use_ppca_keeps_the_covariance_defaults():
+    args = _resolved("--no-use-ppca")
+    assert args.use_ppca is False
+    assert args.ignore_zero_frequency is False
+    assert args.ppca_loading_uncertainty is False
+    assert args.ppca_crossfit is False
+    assert args.ppca_crossfit_noise_scale is False
+    assert args.ppca_pc_prior == "shared"
+    assert _resolved("--no-use-ppca", "--ignore-zero-frequency").ignore_zero_frequency is True
+
+
+@pytest.mark.parametrize(
+    "options, name, expected",
+    [
+        (["--no-ignore-zero-frequency"], "ignore_zero_frequency", False),
+        (["--no-ppca-crossfit"], "ppca_crossfit_noise_scale", False),
+        (["--no-ppca-crossfit-noise-scale"], "ppca_crossfit_noise_scale", False),
+        (["--no-ppca-loading-uncertainty"], "ppca_pc_prior", "shared"),
+        (["--ppca-pc-prior", "shared"], "ppca_pc_prior", "shared"),
+        (["--ppca-em-iters", "20"], "ppca_em_iters", 20),
+    ],
+)
+def test_explicit_ppca_options_override_the_defaults(options, name, expected):
+    assert getattr(_resolved(*options), name) == expected
+
+
+@pytest.mark.parametrize("option", [["--ppca-crossfit"], ["--ppca-loading-uncertainty"], ["--ppca-pc-prior", "ml"]])
+def test_ppca_options_are_refused_with_the_covariance_estimator(option):
+    with pytest.raises(ValueError, match="PPCA options given with --no-use-ppca"):
+        _resolved("--no-use-ppca", *option)
 
 
 def test_resolve_ppca_contrast_mode_auto():
@@ -302,15 +352,67 @@ def test_resolve_ppca_contrast_mode_auto():
     )
 
 
-def test_configure_ppca_single_zdim_overrides_options():
-    args = SimpleNamespace(ppca_zdim=7, zdim=[1, 2, 4])
+def test_configure_ppca_single_zdim_fits_one_dimension_and_keeps_the_smaller_ones():
+    args = SimpleNamespace(ppca_zdim=7, zdim=[1, 2, 4, 10])
     options = SimpleNamespace(zs_dim_to_test=[1, 2, 4, 10])
 
     out = pipeline_cmd._configure_ppca_single_zdim(args, options)
 
     assert out == 7
-    assert args.zdim == [7]
+    # One fit of 7 components; 1, 2 and 4 are stored as its leading marginals, 10 is dropped.
+    assert args.zdim == [1, 2, 4, 7]
     assert options.zs_dim_to_test == [7]
+
+
+def _random_ppca_embedding(n=5, q=4, seed=0):
+    rng = np.random.default_rng(seed)
+    eigenvalues = np.array([3.0, 1.0, 0.5, 0.2])[:q]
+
+    def spd():
+        a = rng.normal(size=(n, q, q))
+        return np.einsum("nij,nkj->nik", a, a) + 0.5 * np.eye(q)
+
+    P, H = spd(), spd()
+    coords = rng.normal(size=(n, q))
+    coords_noreg = rng.normal(size=(n, q))
+    c = rng.uniform(0.8, 1.2, size=n)
+    embeddings = tuple({q: x.astype(np.float32)} for x in (coords, coords_noreg, P, H, c, c))
+    return embeddings, eigenvalues, (coords, coords_noreg, P, H)
+
+
+def test_leading_marginal_embeddings_are_the_gaussian_marginals():
+    embeddings, eigenvalues, (coords, m, P, H) = _random_ppca_embedding()
+    out = pipeline_cmd._leading_marginal_embeddings(embeddings, eigenvalues, [1, 2, 4, 10])
+    assert all(sorted(d) == [1, 2, 4] for d in out)
+    for k in (1, 2):
+        # Posterior with the prior: first k entries of the mean, inverse of the leading covariance block.
+        np.testing.assert_allclose(out[0][k], coords[:, :k], rtol=1e-6)
+        expected = np.linalg.inv(np.linalg.inv(P.astype(np.float32).astype(np.float64))[:, :k, :k])
+        np.testing.assert_allclose(out[2][k], expected, rtol=1e-4)
+        # Without the prior on the first k, the rest integrated out under N(0, eigenvalues): the
+        # marginal of the Gaussian with precision A = H + diag(0, 1 / eigenvalues_rest), linear H m.
+        H64, m64 = H.astype(np.float32).astype(np.float64), m.astype(np.float32).astype(np.float64)
+        A = H64.copy()
+        A[:, k:, k:] += np.diag(1 / eigenvalues[k:])
+        cov = np.linalg.inv(A)
+        mean = np.einsum("nij,nj->ni", cov, np.einsum("nij,nj->ni", H64, m64))
+        np.testing.assert_allclose(out[3][k], np.linalg.inv(cov[:, :k, :k]), rtol=1e-4)
+        np.testing.assert_allclose(out[1][k], mean[:, :k], rtol=1e-4, atol=1e-5)
+        np.testing.assert_array_equal(out[4][k], out[4][4])
+    # The fitted dimension is returned unchanged.
+    for before, after in zip(embeddings, out):
+        assert after[4] is before[4]
+
+
+def test_leading_marginal_without_the_prior_ignores_switched_off_components():
+    # Components the fit switched off have prior variance ~0: the first k coordinates are then
+    # estimated as if the others were absent.
+    embeddings, _, (_, m, _, H) = _random_ppca_embedding()
+    out = pipeline_cmd._leading_marginal_embeddings(embeddings, np.array([3.0, 1.0, 1e-13, 1e-13]), [2])
+    H64, m64 = H.astype(np.float32).astype(np.float64), m.astype(np.float32).astype(np.float64)
+    b = np.einsum("nij,nj->ni", H64, m64)
+    np.testing.assert_allclose(out[3][2], H64[:, :2, :2], rtol=1e-5)
+    np.testing.assert_allclose(out[1][2], np.linalg.solve(H64[:, :2, :2], b[:, :2, None])[..., 0], rtol=1e-4, atol=1e-5)
 
 
 def test_rescale_ppca_posteriors_matches_covariance_space_formula():

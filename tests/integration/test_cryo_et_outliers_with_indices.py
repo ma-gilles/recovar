@@ -143,6 +143,7 @@ def _run_pipeline(
         "-m",
         "recovar.command_line",
         "pipeline_with_outliers",
+        "--no-use-ppca",  # the quality baselines are covariance runs of the published code
         str(dataset_dir / "particles.star"),
         "--poses",
         str(dataset_dir / "poses.pkl"),

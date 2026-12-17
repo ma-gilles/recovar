@@ -340,9 +340,10 @@ def add_args(parser: argparse.ArgumentParser):
     adv.add_argument(
         "--ignore-zero-frequency",
         dest="ignore_zero_frequency",
-        action="store_true",
-        help="Ignore zero frequency (useful when images are normalized to 0 mean). "
-        "Experimental: inflates DC noise by 1e16",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Ignore the zero frequency of the images (their mean, often normalized away): inflates its "
+        "noise by 1e16. Default: on with PPCA, off with the covariance estimator (--no-use-ppca).",
     )
     adv.add_argument(
         "--padding",
@@ -370,15 +371,20 @@ def add_args(parser: argparse.ArgumentParser):
     adv.add_argument(
         "--use-ppca",
         dest="use_ppca",
-        action="store_true",
-        help="Refine the covariance basis with PPCA EM before exporting embeddings.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Estimate the principal components with probabilistic PCA fitted by EM (default; needs a CUDA "
+        "GPU). Its defaults: --ppca-loading-uncertainty, --ppca-crossfit with --ppca-crossfit-noise-scale, "
+        "--ppca-pc-prior ml, --ignore-zero-frequency, --ppca-em-iters 40, one latent dimension "
+        "(--ppca-zdim). --no-use-ppca uses the covariance estimator, which stores the embeddings of every "
+        "--zdim and runs on the CPU too.",
     )
     adv.add_argument(
         "--ppca-em-iters",
         dest="ppca_em_iters",
         type=int,
-        default=20,
-        help="Number of PPCA EM refinement iterations when --use-ppca is enabled.",
+        default=40,
+        help="Number of PPCA EM iterations (default 40).",
     )
     adv.add_argument(
         "--ppca-zdim",
@@ -488,9 +494,10 @@ def add_args(parser: argparse.ArgumentParser):
     adv.add_argument(
         "--ppca-crossfit",
         dest="ppca_crossfit",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help=(
-            "Cross-fit the PPCA latent model. The components are fitted on every image as usual; "
+            "Cross-fit the PPCA latent model (default on with PPCA). The components are fitted on every image as usual; "
             "they are then re-estimated without each half-set, and the eigenvalues, the contrast "
             "prior and the embedding of an image all use the components that did not see it. This "
             "removes the shrinkage of the eigenvalues by the prior on the components and the "
@@ -524,9 +531,10 @@ def add_args(parser: argparse.ArgumentParser):
     adv.add_argument(
         "--ppca-crossfit-noise-scale",
         dest="ppca_crossfit_noise_scale",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help=(
-            "With --ppca-crossfit: also estimate one noise scale for the latent variables. Variance "
+            "With --ppca-crossfit (default on with it): also estimate one noise scale for the latent variables. Variance "
             "that the components leave out (heterogeneity beyond them, interpolation error) acts "
             "as extra noise on each image's latent coordinates; without this option it is "
             "attributed to the eigenvalues, which come out too large, and the embedding is "
@@ -537,12 +545,13 @@ def add_args(parser: argparse.ArgumentParser):
         "--ppca-pc-prior",
         dest="ppca_pc_prior",
         choices=("shared", "ml"),
-        default="shared",
+        default=None,
         help=(
-            "Prior variance of the PPCA loadings. 'shared' (default): one variance per Fourier shell for "
-            "all components, from the data variance. 'ml': one variance per component and shell, "
-            "re-estimated by type-II maximum likelihood during the EM (Bayesian PCA with relevance "
-            "determination per shell), which shrinks the noise of weak components. Needs "
+            "Prior variance of the PPCA loadings. 'shared': one variance per Fourier shell for all "
+            "components, from the data variance. 'ml' (default with --ppca-loading-uncertainty): one "
+            "variance per component and shell, re-estimated by type-II maximum likelihood during the EM "
+            "(Bayesian PCA with relevance determination per shell), which shrinks the noise of weak "
+            "components and switches off components the data do not support. Needs "
             "--ppca-loading-uncertainty."
         ),
     )
@@ -560,9 +569,10 @@ def add_args(parser: argparse.ArgumentParser):
     adv.add_argument(
         "--ppca-loading-uncertainty",
         dest="ppca_loading_uncertainty",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help=(
-            "Variational E-step for the PPCA fit: average the latent precision over the "
+            "Variational E-step for the PPCA fit (default on with PPCA): average the latent precision over the "
             "posterior of the loadings, and learn the std of the contrast prior N(1, s2) "
             "instead of rescaling the loadings by the mean contrast. Keeps the latent scale "
             "consistent with its prior, which removes most of the upward bias of the "
@@ -1103,11 +1113,66 @@ def _resolve_ppca_pcs_per_mask(args, n_masks, latent_size, default_rest):
 
 
 def _configure_ppca_single_zdim(args, options):
-    """Force pipeline metadata/options into the single-zdim PPCA contract."""
+    """Set the latent dimensions of a PPCA run: one fit of ``--ppca-zdim`` components.
+
+    PPCA fits ``--ppca-zdim`` components once (``options.zs_dim_to_test``); the embeddings of the
+    smaller ``--zdim`` values are the leading marginals of that fit (:func:`_leading_marginal_embeddings`)
+    and are stored too, so ``args.zdim`` keeps them. Larger ones need a larger ``--ppca-zdim``.
+    """
     basis_size = _resolve_ppca_zdim(args)
-    args.zdim = [basis_size]
+    requested = [int(z) for z in np.atleast_1d(getattr(args, "zdim", []))]
+    larger = sorted(z for z in requested if z > basis_size)
+    if larger:
+        logger.info(
+            "PPCA fits %d components: no embedding of zdim %s (pass --ppca-zdim to fit more)", basis_size, larger
+        )
+    args.zdim = sorted({z for z in requested if 0 < z < basis_size} | {basis_size})
     options.zs_dim_to_test = [basis_size]
     return basis_size
+
+
+def _leading_marginal_embeddings(embeddings, eigenvalues, zdims):
+    """Embeddings of the first ``k`` components, for each ``k`` in ``zdims``, from a PPCA embedding of ``q``.
+
+    ``embeddings``: the six embedding dictionaries (coordinates, coordinates without the prior,
+    their precisions, contrasts, contrasts without the prior) holding one key ``q``;
+    ``eigenvalues``: the ``q`` prior variances of the coordinates. Returns them with a key for every
+    ``k < q`` of ``zdims`` added.
+
+    The coordinates are Gaussian posteriors, so the embedding of the first ``k`` is their marginal:
+    the first ``k`` entries of the posterior mean, and the inverse of the leading block of the
+    posterior covariance (the Schur complement of the precision). The estimate without the prior
+    keeps no prior on the first ``k`` coordinates and integrates the other ``q - k`` out under their
+    prior ``N(0, eigenvalues)``: with ``A = H + diag(0, 1/eigenvalues_rest)`` and ``b = H m`` the
+    likelihood precision and linear term, the marginal has precision
+    ``A_kk - A_kr A_rr^-1 A_rk`` and linear term ``b_k - A_kr A_rr^-1 b_r``. The covariance
+    estimator instead embeds each ``k`` with ``k`` components alone.
+    """
+    coords, coords_noreg, precision, precision_noreg, contrasts, contrasts_noreg = (dict(d) for d in embeddings)
+    (q,) = coords.keys()
+    eigenvalues = np.asarray(eigenvalues, dtype=np.float64)[:q]
+    P = np.asarray(precision[q], dtype=np.float64)
+    H = np.asarray(precision_noreg[q], dtype=np.float64)
+    m = np.asarray(coords_noreg[q], dtype=np.float64)
+    b = np.einsum("nij,nj->ni", H, m)
+    for k in sorted({int(z) for z in zdims if 0 < int(z) < q}):
+        cov = np.linalg.inv(P)[:, :k, :k]
+        prec_k = np.linalg.inv(cov)
+        coords[k] = np.ascontiguousarray(coords[q][:, :k])
+        precision[k] = (0.5 * (prec_k + np.swapaxes(prec_k, -1, -2))).astype(np.float32)
+        A = H.copy()
+        A[:, k:, k:] += np.diag(1.0 / np.maximum(eigenvalues[k:], 1e-30 * max(eigenvalues.max(), 1e-30)))
+        gain = np.linalg.solve(A[:, k:, k:], np.swapaxes(A[:, :k, k:], -1, -2))  # A_rr^-1 A_rk
+        marginal = A[:, :k, :k] - np.einsum("nir,nrj->nij", A[:, :k, k:], gain)
+        linear = b[:, :k] - np.einsum("nri,nr->ni", gain, b[:, k:])
+        marginal = 0.5 * (marginal + np.swapaxes(marginal, -1, -2))
+        # The same relative ridge as the likelihood solve of the EM (_latent_posteriors).
+        ridge = 1e-8 * np.trace(marginal, axis1=1, axis2=2)[:, None, None] / k * np.eye(k)
+        coords_noreg[k] = np.linalg.solve(marginal + ridge, linear[..., None])[..., 0].astype(np.float32)
+        precision_noreg[k] = marginal.astype(np.float32)
+        contrasts[k] = contrasts[q]
+        contrasts_noreg[k] = contrasts_noreg[q]
+    return coords, coords_noreg, precision, precision_noreg, contrasts, contrasts_noreg
 
 
 def _make_ppca_initial_loading(volume_size, basis_size, seed=0, init_scale=0.01, volume_shape=None):
@@ -1617,8 +1682,46 @@ def _run_ppca_refinement(
 # ---------------------------------------------------------------------------
 
 
+def resolve_estimator_defaults(args):
+    """Fill in the options whose default depends on the estimator; an option given explicitly is kept.
+
+    PPCA (``--use-ppca``, the default) runs with the variational E-step, the cross-fitted latent
+    model with its noise scale, one prior variance per component and shell, and the zero frequency
+    ignored: the configuration validated against the covariance estimator on synthetic and real data
+    (docs/guide/pipeline.md). The covariance estimator (``--no-use-ppca``) keeps the zero frequency and
+    has no PPCA options. Called at the start of :func:`standard_recovar_pipeline`; idempotent.
+    """
+    ppca = bool(getattr(args, "use_ppca", False))
+    defaults = (
+        ("ignore_zero_frequency", lambda: ppca),
+        ("ppca_loading_uncertainty", lambda: ppca),
+        ("ppca_crossfit", lambda: ppca),
+        ("ppca_crossfit_noise_scale", lambda: bool(args.ppca_crossfit)),
+        ("ppca_pc_prior", lambda: "ml" if args.ppca_loading_uncertainty else "shared"),
+    )
+    for name, default in defaults:
+        if getattr(args, name, None) is None:
+            setattr(args, name, default())
+    if not ppca:
+        given = [
+            name
+            for name in ("ppca_loading_uncertainty", "ppca_crossfit", "ppca_crossfit_noise_scale")
+            if getattr(args, name)
+        ]
+        if given or args.ppca_pc_prior != "shared":
+            raise ValueError(
+                "PPCA options given with --no-use-ppca: "
+                + ", ".join(
+                    f"--{name.replace('_', '-')}"
+                    for name in given + (["ppca_pc_prior"] if args.ppca_pc_prior != "shared" else [])
+                )
+            )
+    return args
+
+
 def standard_recovar_pipeline(args):
     st_time = time.time()
+    resolve_estimator_defaults(args)
 
     # --- Auto-convert RELION5 tomo data if --tomograms is provided ---
     if getattr(args, "tomograms", None) is not None:
@@ -1656,8 +1759,8 @@ def standard_recovar_pipeline(args):
     has_gpu = utils.jax_has_gpu()
     if getattr(args, "use_ppca", False) and (not has_gpu):
         raise ValueError(
-            "--use-ppca currently requires a CUDA GPU. "
-            "The PPCA E/M-step path uses CUDA FFI backprojection kernels and does not yet support CPU-only runs."
+            "PPCA (--use-ppca, the default estimator) requires a CUDA GPU: its E/M steps use the CUDA FFI "
+            "backprojection kernels. Pass --no-use-ppca to run the covariance estimator on the CPU."
         )
 
     if (not args.accept_cpu) and (not has_gpu):
@@ -2307,6 +2410,28 @@ def standard_recovar_pipeline(args):
             latent_precision_noreg[key] = latent_precision_noreg[key][:, zdim_for_rest:, zdim_for_rest:]
         u["rescaled"] = u["rescaled"][:, zdim_for_rest:]
         s["rescaled"] = s["rescaled"][zdim_for_rest:]
+
+    if getattr(args, "use_ppca", False) and len(args.zdim) > 1:
+        (
+            latent_coords,
+            latent_coords_noreg,
+            latent_precision,
+            latent_precision_noreg,
+            est_contrasts,
+            est_contrasts_noreg,
+        ) = _leading_marginal_embeddings(
+            (
+                latent_coords,
+                latent_coords_noreg,
+                latent_precision,
+                latent_precision_noreg,
+                est_contrasts,
+                est_contrasts_noreg,
+            ),
+            s["rescaled"],
+            args.zdim,
+        )
+        logger.info("PPCA: embeddings of zdim %s are the leading marginals of zdim %d", args.zdim[:-1], args.zdim[-1])
 
     # --- Save volumes ---
     paths.ensure_volumes_dir()

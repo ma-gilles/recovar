@@ -175,6 +175,7 @@ def pipeline_output(dataset_dir, shared_dir):
         "-m",
         "recovar.command_line",
         "pipeline",
+        "--no-use-ppca",  # the quality baselines are covariance runs of the published code
         str(mrcs),
         "--poses",
         str(poses),

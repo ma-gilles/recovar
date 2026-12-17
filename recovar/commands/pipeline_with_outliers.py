@@ -201,6 +201,12 @@ def _run_pipeline_with_outlier_removal_impl(args):
 
         # Run the pipeline
         standard_recovar_pipeline(args)
+        if zdim not in args.zdim:
+            # PPCA stores the embeddings of the --zdim values up to --ppca-zdim
+            # (pipeline._configure_ppca_single_zdim), which leaves args.zdim at the stored ones.
+            stored = [z for z in args.zdim if z <= zdim] or list(args.zdim)
+            logger.info("zdim %s was not fitted; outlier detection uses zdim %s", zdim, max(stored))
+            zdim = max(stored)
 
         # Add plot
         po = output.PipelineOutput(args.outdir)

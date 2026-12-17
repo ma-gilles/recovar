@@ -717,6 +717,13 @@ def main():
     parser.add_argument("--noise-model", type=str, default="radial", help="Noise model for the test dataset")
     parser.add_argument("--new-noise-est", action="store_true", help="Use new noise estimation method")
     parser.add_argument(
+        "--use-ppca",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Run the pipeline with PPCA, the pipeline's default estimator. Off by default here: the quality "
+        "baselines of this test are runs of the covariance estimator of the published code.",
+    )
+    parser.add_argument(
         "--generate-pdb-volumes",
         action="store_true",
         help="Generate test volumes from PDB 5nrl (spliceosome) with rigid-body motion "
@@ -953,6 +960,7 @@ def main():
 
     if args.new_noise_est:
         cmd.append("--new-noise-est")
+    cmd.append("--use-ppca" if getattr(args, "use_ppca", False) else "--no-use-ppca")
 
     pipeline_parser = pipeline.add_args(argparse.ArgumentParser())
     pipeline_args = pipeline_parser.parse_args(cmd)
