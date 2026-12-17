@@ -1009,7 +1009,7 @@ def test_mackay_update_approaches_the_shell_maximum_likelihood_far_faster_than_e
 
 
 @pytest.mark.parametrize("update", ["em", "mackay"])
-def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fits_start_from_the_initial_prior(
+def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fits_hold_the_joint_prior_fixed(
     monkeypatch, update
 ):
     ppca_impl, dataset, W_initial, W_step, _, seen = _crossfit_em_fixture(monkeypatch)
@@ -1051,19 +1051,26 @@ def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fit
     # Joint fit, then one fit per half-set, three steps each.
     assert len(priors) == 9
     floor = 1e-6 * np.ones(n_shells)
-    for fit in range(3):
-        steps = range(3 * fit, 3 * fit + 3)
-        # Steps 0 and 1 use the prior the fit started from: the half-set fits start from the
-        # initial prior, not from the per-component prior learned on every image.
-        for step in list(steps)[:2]:
-            np.testing.assert_array_equal(priors[step], initial_prior)
-        # Step 2 uses the per-component prior learned from the M-step of step 1 of the same fit.
-        expected, _ = ppca_impl._per_component_shell_prior(
-            jnp.asarray(fitted[3 * fit + 1]), jnp.asarray(cov), dataset.volume_shape, floor, np.full(2, 0.25),
+
+    def learned(step):
+        prior, _ = ppca_impl._per_component_shell_prior(
+            jnp.asarray(fitted[step]), jnp.asarray(cov), dataset.volume_shape, floor, np.full(2, 0.25),
             prior_fraction=prior_fraction if update == "mackay" else None,
         )  # fmt: skip
-        np.testing.assert_allclose(priors[3 * fit + 2], expected, rtol=1e-5)
-        assert not np.allclose(priors[3 * fit + 2][:, 0], priors[3 * fit + 2][:, 1])
+        return np.asarray(prior)
+
+    # Every fit uses the prior it started from in steps 0 and 1 (pc_prior_start=1).
+    for fit in range(3):
+        for step in (3 * fit, 3 * fit + 1):
+            np.testing.assert_array_equal(priors[step], initial_prior)
+    # Step 2 of the joint fit uses the per-component prior learned from its M-step of step 1.
+    np.testing.assert_allclose(priors[2], learned(1), rtol=1e-5)
+    assert not np.allclose(priors[2][:, 0], priors[2][:, 1])
+    # The half-set fits switch at the same step to the prior the joint fit ended with (learned from
+    # its last M-step) and hold it: it is not learned again from the half-set's own M-steps.
+    for fit in (1, 2):
+        np.testing.assert_allclose(priors[3 * fit + 2], learned(2), rtol=1e-5)
+        assert not np.allclose(priors[3 * fit + 2], learned(3 * fit + 1), rtol=1e-3)
     crossfit = posterior_info["crossfit"]
     assert crossfit["pc_prior"] == "ml"
     assert crossfit["pc_prior_update"] == update
@@ -1078,7 +1085,9 @@ def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fit
     [
         ({"pc_prior": "ml"}, "needs loading_uncertainty"),
         ({"pc_prior": "ml", "loading_uncertainty": True, "refitb_every": 2}, "cannot be combined"),
-        ({"pc_prior": "per-component"}, "must be 'shared' or 'ml'"),
+        ({"pc_prior": "per-component"}, "must be 'shared', 'ml' or 'fixed'"),
+        ({"pc_prior": "fixed", "loading_uncertainty": True}, "given with it only"),
+        ({"pc_prior_fixed": np.ones((64, 2), dtype=np.float32)}, "given with it only"),
         ({"pc_prior_update": "mackay"}, "needs pc_prior='ml'"),
         ({"pc_prior": "ml", "loading_uncertainty": True, "pc_prior_update": "newton"}, "must be 'em' or 'mackay'"),
     ],

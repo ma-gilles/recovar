@@ -78,6 +78,21 @@ on half-set 1) and $W_{-1}$ (fitted on half-set 0): no image of half-set $k$ ent
 $W_{-k}$ at any iteration. The cost is one more EM run in total (two runs on half of the
 images).
 
+With the per-component prior of `ppca_loading_uncertainty.md` (`--ppca-pc-prior ml`) the
+half-set fits take the prior learned on all images, held fixed from the iteration where the
+fit on all images starts to update it (`pc_prior="fixed"` of `EM`). The prior is a
+hyperparameter of the model, one variance per component and shell, and is fitted once on all
+images like the noise variance; the loadings, which have one coefficient per voxel, are what
+the cross-fit keeps away from the images they score. An earlier version learned the prior
+again inside each half-set fit. With half of the images the evidence for a weak component is
+halved, the update switches it off, and the span of $W_{-k}$ misses a component that $W$
+keeps: on a synthetic set at noise level 10 after 80 EM iterations, $W$ kept three components
+and one half-set fit two (cosine 0.004 between the third direction of the spans), so the
+images of that half-set could not measure the third coordinate. Their posterior along it fell
+back to the prior, and the estimate without the prior (`likelihood_mean`, read by the density
+estimators) had a per-image precision with median condition number $3\times10^5$ against 6
+after 40 iterations.
+
 A cheaper construction was tried and rejected: keep the latent moments of the last
 joint E-step and solve the M-step on the sums of one half-set. It removes the direct
 term of bias 3, but the moments of the other half-set were computed with loadings that

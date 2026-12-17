@@ -2088,6 +2088,7 @@ def EM(
     pc_prior="shared",
     pc_prior_start=4,
     pc_prior_update="em",
+    pc_prior_fixed=None,
 ):
     """Run EM for L2-regularized PPCA.
 
@@ -2139,7 +2140,14 @@ def EM(
             throughout. ``"ml"``: from EM iteration ``pc_prior_start`` (0-based) on, one prior
             variance per component and Fourier shell, re-estimated after every M-step by type-II
             maximum likelihood (:func:`_per_component_shell_prior`); needs ``loading_uncertainty``.
-            The fits without a half-set of the cross-fit do the same.
+            ``"fixed"``: from the same iteration on, the prior is ``pc_prior_fixed`` (a full-volume
+            ``(volume, q)`` per-component prior), not re-estimated. The fits without a fold of the
+            cross-fit use ``"fixed"`` with the per-component prior learned here on every image: the
+            prior is a hyperparameter of the model, fitted once like the noise variance. Learned
+            again on a fold's images alone, the update switches off weak components that the fit on
+            every image keeps (fewer images, less evidence), the span the fold's images are scored
+            with then misses those components, and their coordinates are undetermined
+            (docs/math/ppca_crossfit.md).
         pc_prior_start: First iteration whose M-step result updates the per-component prior.
         pc_prior_update: ``"em"`` (default) or ``"mackay"``: the fixed-point update of the
             per-component prior (:func:`_per_component_shell_prior`); same fixed points, MacKay's
@@ -2174,16 +2182,18 @@ def EM(
     # W = jr.normal(matrix_key, (experiment_dataset.volume_size, basis_size), dtype = experiment_dataset.dtype_real)
     # W = linalg.batch_dft3(W, experiment_dataset.volume_shape, basis_size)
     # eigenvalue = np.ones(basis_size)
-    if pc_prior not in ("shared", "ml"):
-        raise ValueError(f"pc_prior must be 'shared' or 'ml', not {pc_prior!r}")
+    if pc_prior not in ("shared", "ml", "fixed"):
+        raise ValueError(f"pc_prior must be 'shared', 'ml' or 'fixed', not {pc_prior!r}")
+    if (pc_prior == "fixed") != (pc_prior_fixed is not None):
+        raise ValueError("pc_prior_fixed is the prior of pc_prior='fixed' and is given with it only")
     if pc_prior_update not in ("em", "mackay"):
         raise ValueError(f"pc_prior_update must be 'em' or 'mackay', not {pc_prior_update!r}")
     if pc_prior_update != "em" and pc_prior != "ml":
         raise ValueError(f"pc_prior_update={pc_prior_update!r} updates the per-component prior: it needs pc_prior='ml'")
-    if pc_prior == "ml" and not loading_uncertainty:
-        raise ValueError("pc_prior='ml' needs loading_uncertainty: its update uses the posterior covariance of W")
-    if pc_prior == "ml" and (projcov_every > 0 or refitb_every > 0):
-        raise ValueError("pc_prior='ml' cannot be combined with the projected-covariance or RefitB rotations of W")
+    if pc_prior != "shared" and not loading_uncertainty:
+        raise ValueError(f"pc_prior={pc_prior!r} needs loading_uncertainty: its update uses the posterior covariance of W")
+    if pc_prior != "shared" and (projcov_every > 0 or refitb_every > 0):
+        raise ValueError(f"pc_prior={pc_prior!r} cannot be combined with the projected-covariance or RefitB rotations of W")
     covariance_datasets = None
     if crossfit_images is not None:
         if fit_datasets is not None:
@@ -2279,8 +2289,8 @@ def EM(
     loading_cov_shell = None
     pc_prior_shells = None
     pc_prior_floor = None
-    # The prior the fit starts from: the fits without a half-set of the cross-fit start from it too,
-    # not from the per-component prior learned here on all images.
+    # The prior the fit starts from: the fits without a fold of the cross-fit start from it too, and
+    # switch to the per-component prior learned here at the same iteration (pc_prior="fixed").
     W_prior_initial = W_prior
     # Support fraction of each component, as in the M-step's posterior covariance of the loadings.
     pc_support_fraction = _support_fraction_per_component(volume_mask, masks, pc_mask_assignment, basis_size)
@@ -2352,6 +2362,8 @@ def EM(
                     iter_i,
                     " ".join(f"{a:.1e}/{b:.1e}" for a, b in zip(pc_prior_shells[:, min(10, pc_prior_shells.shape[1] - 1)], pc_prior_shells[:, -1])),
                 )
+            elif pc_prior == "fixed" and iter_i >= pc_prior_start:
+                W_prior = pc_prior_fixed
 
         # ── Contrast renormalization ──────────────────────────────────────
         # W and c are not jointly identifiable: if E[c] drifts to c_bar,
@@ -2616,6 +2628,11 @@ def EM(
         halfset_images = [
             np.asarray(experiment_dataset.halfset_local_image_indices(k), dtype=np.int64) for k in range(2)
         ]
+        # The per-component prior is the one learned above on every image, held fixed
+        # (pc_prior="fixed" in the docstring).
+        fold_fit_arguments = dict(fit_arguments)
+        if pc_prior == "ml":
+            fold_fit_arguments.update(pc_prior="fixed", pc_prior_update="em", pc_prior_fixed=W_prior)
         loadings_without_fold = []
         for left_out, fold in enumerate(folds):
             logger.info("cross-fit: fitting the loadings without fold %d of %d", left_out, len(folds))
@@ -2632,7 +2649,7 @@ def EM(
                     W_initial,
                     W_prior_initial,
                     fit_datasets=other_images,
-                    **fit_arguments,
+                    **fold_fit_arguments,
                 )[2]
             )
             del other_images
