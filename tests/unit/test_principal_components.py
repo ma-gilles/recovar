@@ -677,3 +677,47 @@ def test_make_symmetric_columns_gpu(gpu_device):
     np.testing.assert_allclose(cpu_cols, gpu_cols, atol=1e-5, rtol=1e-5)
     np.testing.assert_array_equal(cpu_minus, gpu_minus)
     np.testing.assert_array_equal(cpu_good, gpu_good)
+
+
+@pytest.mark.parametrize(
+    "contrast, knocked_out",
+    [("contrast_qr", True), ("contrast_qr_shared", True), ("none", False), ("none_shared", False)],
+)
+def test_corrected_contrast_takes_the_components_orthogonal_to_the_mean(monkeypatch, contrast, knocked_out):
+    """--correct-contrast removes the mean direction from the first-pass components whether the contrast is one
+    per image or one per tilt-series particle ("contrast_qr_shared"); without it nothing is removed."""
+    cryos = type(
+        "Cryo", (), {"volume_shape": (2, 2, 2), "grid_size": 2, "volume_size": 8, "dtype": np.complex64, "image_size": 4}
+    )()
+    options = AlgorithmOptions(
+        volume_mask_option="none", zs_dim_to_test=[4], contrast=contrast, ignore_zero_frequency=False,
+        keep_intermediate=False,
+    )  # fmt: skip
+    cov_options = {
+        "column_sampling_scheme": "low_freqs", "column_radius": 1, "randomized_sketch_size": 2,
+        "disc_type": "linear_interp", "disc_type_u": "linear_interp", "mask_images_in_proj": False,
+        "n_pcs_to_compute": 2,
+    }  # fmt: skip
+    monkeypatch.setattr(
+        pc.covariance_estimation,
+        "compute_regularized_covariance_columns_in_batch",
+        lambda *args, **kwargs: ({"est_mask": np.ones((8, 2), dtype=np.complex64)}, np.array([0, 1]), np.array([0.1, 0.2])),
+    )
+    monkeypatch.setattr(pc, "get_cov_svds", lambda *a, **k: (np.ones((8, 2), np.float32), np.array([2.0, 1.0], np.float32)))
+    monkeypatch.setattr(
+        pc, "pca_by_projected_covariance",
+        lambda *a, **k: (np.ones((8, 2), dtype=np.complex64), np.array([2.0, 1.0], dtype=np.float32)),
+    )  # fmt: skip
+    calls = []
+
+    def _fake_knock_out(u, s, mean, volume_mask, volume_shape, vol_batch_size, ignore_zero_frequency, correct_contrast):
+        calls.append(correct_contrast)
+        return u, s
+
+    monkeypatch.setattr(pc, "knock_out_mean_component_2", _fake_knock_out)
+    pc.estimate_principal_components(
+        dataset=cryos, options=options, means=_make_means(8), mean_prior=np.zeros(8, dtype=np.complex64),
+        volume_mask=np.ones(8, dtype=np.float32), dilated_volume_mask=np.ones(8, dtype=np.float32),
+        valid_idx=np.arange(2), batch_size=1, gpu_memory_to_use=8, covariance_options=cov_options, vol_batch_size=3,
+    )  # fmt: skip
+    assert calls == ([True] if knocked_out else [])
