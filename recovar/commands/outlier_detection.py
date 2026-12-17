@@ -43,20 +43,29 @@ def plot_anomaly_detection_results(zs, original_indices, folder_name, save_all_p
     n_features = zs.shape[1]
     total_samples = zs.shape[0]
 
+    def mark_all_inliers(reason):
+        logger.warning("%s Marking all particles as inliers.", reason)
+        with open(os.path.join(folder_name, "inliers_consensus.pkl"), "wb") as f:
+            pickle.dump(original_indices, f)
+        with open(os.path.join(folder_name, "outliers_consensus.pkl"), "wb") as f:
+            pickle.dump(np.array([], dtype=int), f)
+
     # If too few samples, anomaly detection is not meaningful — mark all as inliers
     min_samples = max(5, n_features + 2)
     if total_samples < min_samples:
-        logger.warning(
-            f"Too few samples ({total_samples}) for anomaly detection "
-            f"(need >= {min_samples}). Marking all particles as inliers."
-        )
-        all_inliers = np.arange(total_samples)
-        all_inliers_orig = original_indices
-        with open(os.path.join(folder_name, "inliers_consensus.pkl"), "wb") as f:
-            pickle.dump(all_inliers_orig, f)
-        with open(os.path.join(folder_name, "outliers_consensus.pkl"), "wb") as f:
-            pickle.dump(np.array([], dtype=int), f)
+        mark_all_inliers(f"Too few samples ({total_samples}) for anomaly detection (need >= {min_samples}).")
         return
+
+    # One global rescaling to unit RMS spread. It leaves every decision below unchanged (the robust
+    # covariance is affine-equivariant, LOF and isolation-forest splits scale with the data), but the
+    # minimum covariance determinant compares the support covariance with an absolute zero. PPCA
+    # coordinates are in units of the components' prior standard deviation, which is ~1e-11 when the
+    # cross-fit finds no component reproduced across half-sets (10-particle tilt-series smoke test).
+    spread = float(np.sqrt(np.mean((zs - zs.mean(axis=0)) ** 2)))
+    if not np.isfinite(spread) or spread == 0.0:
+        mark_all_inliers(f"The embedding has no spread (RMS {spread}).")
+        return
+    zs = zs / np.asarray(spread, dtype=zs.dtype)
 
     # Compute UMAP on valid zs
     umapper = output.umap_latent_space(zs)
