@@ -112,9 +112,13 @@ and the two RHS terms combine to $\text{backproject}(\mathrm{CTF} \cdot (\tilde 
 
 For cryo-ET the EM treats every tilt image as an independent sample with its own latent and
 contrast, exactly as for single-particle images; only the batching differs (whole particles
-are packed into each batch). The fitted loadings estimate the same covariance, and the
-pipeline's embedding then solves one latent per particle in that basis, with one contrast per
-tilt or per particle (`--shared_contrast_across_tilts`).
+are packed into each batch). The fitted loadings estimate the same covariance. The latent
+covariance, the contrast prior and the posteriors of the cross-fit then use one latent and
+one contrast per particle, shared by its tilt images (`ppca_crossfit.md`, "Tilt series"), and
+the pipeline embeds each particle with that posterior. One contrast per particle is the
+pipeline default for tilt series (`--shared_contrast_across_tilts`, for the covariance
+estimator too); `--no-shared_contrast_across_tilts` estimates one per tilt image, and PPCA then
+embeds with the pipeline's per-particle embedding.
 
 Tying the tilts of a particle to one latent inside the E-step (summing $H$, $g$, $h$ over
 the particle) was implemented and compared on six synthetic tilt-series datasets (21 tilts,
@@ -139,4 +143,6 @@ projected-covariance and RefitB refinements.
 | EM threading | `recovar/ppca/ppca.py:EM_step_half` |
 | Tilt-series batching | `recovar/ppca/ppca.py:_iter_processed_batches_half` |
 | Tilt-series option checks | `recovar/commands/pipeline.py:_run_ppca_refinement` |
+| Per-particle posteriors (tilt series) | `recovar/ppca/ppca.py:_posteriors_from_statistics` |
+| Shared tilt contrast default | `recovar/commands/pipeline.py:_resolve_shared_tilt_contrast` |
 | Spectral eigendecomp | `recovar/ppca/contrast_posterior.py:_spectral_decomposition` |

@@ -1574,6 +1574,90 @@ def _latent_posteriors(
     )
 
 
+def _posteriors_from_statistics(
+    stats,
+    *,
+    contrast_mode,
+    contrast_grid,
+    contrast_weights,
+    contrast_mean,
+    contrast_variance,
+    noise_scale=1.0,
+):
+    """Posterior moments of the latent ``z ~ N(0, I)`` and the contrast from the statistics of
+    :func:`_latent_statistics`, one row per entry (an image, or a particle of a tilt series).
+
+    Model: ``y = c A (mu + W z) + noise``, with the statistics computed along the loadings ``W``.
+    For a particle of a tilt series the statistics are sums over its tilt images, so the latent
+    and the contrast are those of the particle, shared by its tilt images: the model with which
+    :func:`_fit_latent_covariance` fits the latent covariance and the contrast prior. The contrast
+    is ``N(contrast_mean, contrast_variance)``, marginalised or profiled as in the E-step of
+    :func:`EM` (``contrast_mode``), or one with ``contrast_mode="none"``. ``noise_scale``
+    multiplies the noise variance (it divides every statistic).
+
+    Returns a :class:`LatentPosteriors`; its likelihood terms are those of :func:`_latent_posteriors`:
+    precision ``c^2 H`` and mean ``(c^2 H)^-1 (c g - c^2 h)`` at the posterior-mean contrast ``c``.
+    See docs/math/ppca_crossfit.md, "Tilt series".
+    """
+    H = np.asarray(stats["H"], dtype=np.float64) / noise_scale
+    g = np.asarray(stats["g"], dtype=np.float64) / noise_scale
+    h = np.asarray(stats["h"], dtype=np.float64) / noise_scale
+    q = H.shape[-1]
+    if contrast_mode == "none":
+        covariance = np.linalg.inv(np.eye(q)[None] + H)
+        mean = np.einsum("nij,nj->ni", covariance, g - h)
+        second_moment = covariance + mean[:, :, None] * mean[:, None, :]
+        mean_c = np.ones(H.shape[0])
+    else:
+        from recovar.ppca import contrast_posterior
+
+        result = contrast_posterior.solve_latent_posterior(
+            H=jnp.asarray(H, dtype=jnp.float64),
+            g=jnp.asarray(g, dtype=jnp.float64),
+            h=jnp.asarray(h, dtype=jnp.float64),
+            lambdas=jnp.ones(q, dtype=jnp.float64),
+            contrast_mode=contrast_mode,
+            contrast_nodes=None if contrast_grid is None else jnp.asarray(contrast_grid),
+            contrast_weights=None if contrast_weights is None else jnp.asarray(contrast_weights),
+            contrast_mean=contrast_mean,
+            contrast_variance=contrast_variance,
+            **{
+                name: jnp.asarray(np.asarray(stats[name], dtype=np.float64) / noise_scale, dtype=jnp.float64)
+                for name in ("t", "nu", "y_norm_sq")
+            },
+        )
+        mean = np.asarray(result.mean_z, dtype=np.float64)
+        second_moment = np.asarray(result.second_moment_z, dtype=np.float64)
+        mean_c = np.asarray(result.mean_c, dtype=np.float64)
+    precision = mean_c[:, None, None] ** 2 * H
+    linear = mean_c[:, None] * g - mean_c[:, None] ** 2 * h
+    # A relative ridge keeps the solve defined for an entry that does not constrain a direction.
+    ridge = 1e-8 * np.trace(precision, axis1=1, axis2=2)[:, None, None] / q * np.eye(q)
+    return LatentPosteriors(
+        mean=mean,
+        second_moment=second_moment,
+        mean_c=mean_c,
+        likelihood_mean=np.linalg.solve(precision + ridge, linear[..., None])[..., 0],
+        likelihood_precision=precision,
+    )
+
+
+def _particles_of_fold(dataset, fold_images, particle_of_image):
+    """Particle (of the parent dataset) of each particle of a tilt-series fold dataset.
+
+    Image ``j`` of the fold dataset is image ``fold_images[j]`` of the parent, whose particle is
+    ``particle_of_image``. A particle must have all its tilt images in the fold.
+    """
+    parent_images = np.asarray(fold_images, dtype=np.int64)
+    out = np.empty(len(dataset.tilt_particles), dtype=np.int64)
+    for local, images in enumerate(dataset.tilt_particles):
+        parents = np.unique(particle_of_image[parent_images[np.asarray(images, dtype=np.int64)]])
+        if parents.size != 1:
+            raise ValueError(f"tilt images of fold particle {local} belong to particles {parents.tolist()}")
+        out[local] = parents[0]
+    return out
+
+
 def _latent_statistics(dataset, mean_for_slicing, U_half, batch_size, *, disc_type_mean, disc_type):
     """Per-image sufficient statistics of the latent posterior in the basis ``U_half``.
 
@@ -2749,6 +2833,15 @@ def EM(
         row_of_image[em_order] = np.arange(em_order.size)
         fold_of_image = np.full(row_of_image.size, -1, dtype=np.int32)
         parts, rows = [], []
+        # Tilt series: also the posterior of every particle, one latent and one contrast shared by
+        # its tilt images, the model the latent covariance and contrast prior were fitted with.
+        tilt_series = bool(getattr(experiment_dataset, "tilt_series_flag", False))
+        if tilt_series:
+            particle_of_image = np.full(experiment_dataset.n_images, -1, dtype=np.int64)
+            for particle, images in enumerate(experiment_dataset.tilt_particles):
+                particle_of_image[np.asarray(images, dtype=np.int64)] = particle
+            n_particles = len(experiment_dataset.tilt_particles)
+            particle_parts, particle_rows = [], []
         for k, (fold, loadings) in enumerate(zip(folds, posterior_loadings)):
             if len(folds) == 2:
                 fold_images, dataset = halfset_images[k], halfset_datasets[k]
@@ -2774,6 +2867,22 @@ def EM(
                 )
             rows.append(row_of_image[fold_images])
             fold_of_image[fold_images] = k
+            if tilt_series:
+                particle_parts.append(
+                    _posteriors_from_statistics(
+                        _latent_statistics(
+                            dataset,
+                            mean_for_slicing,
+                            loadings,
+                            batch_size,
+                            disc_type_mean=disc_type_mean,
+                            disc_type=disc_type,
+                        ),
+                        noise_scale=crossfit_info["noise_scale"],
+                        **contrast_kwargs,
+                    )
+                )
+                particle_rows.append(_particles_of_fold(dataset, fold_images, particle_of_image))
             del dataset
         rows = np.concatenate(rows)
 
@@ -2796,6 +2905,32 @@ def EM(
             "likelihood_precision": in_em_order("likelihood_precision") * crossfit_info["noise_scale"],
             "crossfit": crossfit_info,
         }
+        if tilt_series:
+            particle_rows = np.concatenate(particle_rows)
+            if not np.array_equal(np.sort(particle_rows), np.arange(n_particles)):
+                raise ValueError("the cross-fit folds must hold every particle exactly once")
+
+            def in_particle_order(name, dtype=None):
+                values = np.concatenate([np.asarray(getattr(part, name), dtype=dtype) for part in particle_parts])
+                ordered = np.empty_like(values)
+                ordered[particle_rows] = values
+                return ordered
+
+            posterior_info["particles"] = {
+                "mean": in_particle_order("mean"),
+                "second_moment": in_particle_order("second_moment"),
+                "mean_c": in_particle_order("mean_c", np.float32),
+                "likelihood_mean": in_particle_order("likelihood_mean"),
+                # As for the images: the likelihood precision of the particle's own noise.
+                "likelihood_precision": in_particle_order("likelihood_precision") * crossfit_info["noise_scale"],
+            }
+            logger.info(
+                "cross-fit: posteriors of %d particles (latent and contrast shared by the tilt images of a "
+                "particle); mean contrast %.4f, std %.4f",
+                n_particles,
+                float(np.mean(posterior_info["particles"]["mean_c"])),
+                float(np.std(posterior_info["particles"]["mean_c"])),
+            )
         logger.info(
             "cross-fit: latent covariance from %d images in %d EM steps, eigenvalue sum %.3e (fit) -> %.3e; "
             "smallest cosine between the spans of the loadings without a fold and of all images %.3f; "
@@ -2832,6 +2967,14 @@ def EM(
         # Vt is orthogonal, so a precision rotates like a second moment.
         posterior_info["likelihood_mean"], posterior_info["likelihood_precision"] = _rotate_posteriors_to_basis(
             posterior_info["likelihood_mean"], posterior_info["likelihood_precision"], Vt
+        )
+    if posterior_info is not None and posterior_info.get("particles") is not None:
+        particles = posterior_info["particles"]
+        particles["mean"], particles["second_moment"] = _rotate_posteriors_to_basis(
+            particles["mean"], particles["second_moment"], Vt
+        )
+        particles["likelihood_mean"], particles["likelihood_precision"] = _rotate_posteriors_to_basis(
+            particles["likelihood_mean"], particles["likelihood_precision"], Vt
         )
     q_out = U_real.shape[0]
     U_half_F = ftu.get_dft3_real(jnp.array(U_real))  # (q, *half_vs)

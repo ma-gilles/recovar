@@ -265,8 +265,11 @@ def add_args(parser: argparse.ArgumentParser):
     tilt.add_argument(
         "--shared_contrast_across_tilts",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Share contrast across tilts in cryo-ET",
+        default=None,
+        help=(
+            "Cryo-ET: one contrast per particle, shared by its tilt images (the default with --tilt-series). "
+            "--no-shared_contrast_across_tilts estimates one contrast per tilt image."
+        ),
     )
     tilt.add_argument(
         "--premultiplied-ctf",
@@ -1049,6 +1052,18 @@ def _compute_embeddings(means, u, s, dataset, volume_mask, options, gpu_memory, 
     return (latent_coords, latent_coords_noreg, latent_precision, latent_precision_noreg, contrasts, contrasts_noreg)
 
 
+def _resolve_shared_tilt_contrast(args):
+    """Whether the contrast of a tilt-series particle is one value shared by its tilt images.
+
+    ``--shared_contrast_across_tilts`` unset means yes for tilt series (the contrast belongs to the
+    particle, like its latent coordinates) and no otherwise.
+    """
+    shared = getattr(args, "shared_contrast_across_tilts", None)
+    if shared is None:
+        return bool(getattr(args, "tilt_series", False))
+    return bool(shared)
+
+
 def _resolve_ppca_contrast_mode(args):
     """Resolve the PPCA contrast mode from CLI args."""
     if getattr(args, "ppca_contrast_mode", "auto") != "auto":
@@ -1557,10 +1572,41 @@ def _run_ppca_refinement(
         (crossfitted and not tilt_series)
         or (bool(getattr(args, "ppca_embed_use_em_contrasts", False)) and contrast_mode == "marginalize")
     )
-    if crossfitted and tilt_series:
-        logger.info("PPCA: tilt series take the cross-fitted eigenvalues; the embedding uses the joint components")
+    # Tilt series: the cross-fit's per-particle posteriors (one latent and one contrast per
+    # particle). They need the contrast shared by the tilts of a particle, the pipeline default.
+    use_particle_posteriors = (
+        tilt_series
+        and crossfitted
+        and posterior_info.get("particles") is not None
+        and bool(getattr(args, "shared_contrast_across_tilts", False))
+    )
+    if crossfitted and tilt_series and not use_particle_posteriors:
+        logger.info(
+            "PPCA: tilt series with one contrast per tilt image take the cross-fitted eigenvalues; "
+            "the embedding uses the joint components"
+        )
 
-    if use_em_posteriors:
+    if use_particle_posteriors:
+        logger.info("PPCA: embedding from the cross-fitted posteriors of the particles")
+        particles = posterior_info["particles"]
+        (
+            latent_coords,
+            latent_coords_noreg,
+            latent_precision,
+            latent_precision_noreg,
+            contrasts,
+            contrasts_noreg,
+        ) = _build_ppca_embedding_outputs(
+            particles["mean"],
+            particles["second_moment"],
+            particles["mean_c"],
+            basis_size,
+            latent_size,
+            eigenvalues=S_ppca,
+            likelihood=(particles["likelihood_mean"], particles["likelihood_precision"]),
+        )
+        embedding_source = "em_particle_posteriors"
+    elif use_em_posteriors:
         # The EM posteriors (z, c) are consistent with each other; re-profiling the contrast would
         # discard the logdet correction and over-estimate it.
         logger.info("PPCA: embedding from the EM posteriors%s", " (cross-fitted)" if crossfitted else "")
@@ -1977,7 +2023,9 @@ def standard_recovar_pipeline(args):
         options.contrast = "contrast_qr"
 
     # Per-image amplitude scaling correction (called "contrast" internally,
-    # "per_image_scale" in cryoSPARC).
+    # "per_image_scale" in cryoSPARC). For tilt series the contrast is a property of the particle
+    # by default: one value shared by its tilt images, like its latent coordinates.
+    args.shared_contrast_across_tilts = _resolve_shared_tilt_contrast(args)
     if args.shared_contrast_across_tilts:
         options.contrast += "_shared"
         logger.info("Setting contrast to shared")
@@ -2008,7 +2056,8 @@ def standard_recovar_pipeline(args):
             contrasts_for_second /= np.mean(contrasts_for_second)
             # Embedding returns contrasts in original dataset order (no halfset reordering needed).
             ds.set_contrasts(contrasts_for_second)
-            options.contrast = "contrast"
+            # The repeat estimates the contrast left after the first pass, per particle as before.
+            options.contrast = "contrast_shared" if args.shared_contrast_across_tilts else "contrast"
 
         ##TODO: mean functions return a dict with volume sized arrays.
         ## I think none of them are on gpu which is good (nothing should be on gpu that absolutely has to be)

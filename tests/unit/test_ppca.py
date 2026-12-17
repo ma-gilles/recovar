@@ -2087,6 +2087,164 @@ def test_em_refuses_unsupported_combinations_with_crossfit(monkeypatch, override
         )
 
 
+def _tilt_particle_statistics(rng, n_tilts=3, n_pixels=40, volume_size=12, q=2, contrast=1.15, signal=0.35):
+    """Whitened tilt images of one particle, ``y_j = c A_j (mu + W z) + noise``, and their summed statistics."""
+    W = signal * rng.normal(size=(volume_size, q))
+    mu = rng.normal(size=volume_size)
+    A = [rng.normal(size=(n_pixels, volume_size)) / np.sqrt(volume_size) for _ in range(n_tilts)]
+    z = rng.normal(size=q)
+    y = [contrast * a @ (mu + W @ z) + rng.normal(size=n_pixels) for a in A]
+    AW = [a @ W for a in A]
+    Amu = [a @ mu for a in A]
+    stats = {
+        "H": sum(m.T @ m for m in AW)[None],
+        "g": sum(m.T @ yj for m, yj in zip(AW, y))[None],
+        "h": sum(m.T @ v for m, v in zip(AW, Amu))[None],
+        "t": np.array([sum(yj @ v for yj, v in zip(y, Amu))]),
+        "nu": np.array([sum(v @ v for v in Amu)]),
+        "y_norm_sq": np.array([sum(yj @ yj for yj in y)]),
+    }
+    return stats, np.concatenate(AW), np.concatenate(Amu), np.concatenate(y)
+
+
+def test_posteriors_from_statistics_is_the_posterior_of_the_particle_with_one_shared_contrast():
+    """The summed statistics give the posterior of (z, c) shared by the tilt images, computed here by brute force
+    on the stacked images: z marginalised in closed form, c on a fine grid of [0, 2] under its prior N(1, s2)."""
+    from recovar.ppca import ppca as ppca_impl
+    from recovar.ppca.contrast_posterior import make_contrast_quadrature
+
+    rng = np.random.default_rng(3)
+    stats, AW, Amu, y = _tilt_particle_statistics(rng)
+    q = AW.shape[1]
+    s2 = 0.09
+    grid = np.linspace(1e-4, 2.0, 8001)
+    log_post, mean_z_c, second_z_c = [], [], []
+    for c in grid:
+        covariance = c**2 * AW @ AW.T + np.eye(y.size)
+        residual = y - c * Amu
+        sign, logdet = np.linalg.slogdet(covariance)
+        log_post.append(-0.5 * (residual @ np.linalg.solve(covariance, residual) + logdet) - 0.5 * (c - 1) ** 2 / s2)
+        posterior_covariance = np.linalg.inv(np.eye(q) + c**2 * AW.T @ AW)
+        mean = posterior_covariance @ (c * AW.T @ residual)
+        mean_z_c.append(mean)
+        second_z_c.append(posterior_covariance + np.outer(mean, mean))
+    weights = np.exp(np.array(log_post) - np.max(log_post))
+    weights /= np.trapezoid(weights, grid) if hasattr(np, "trapezoid") else np.trapz(weights, grid)
+    integrate = lambda values: (np.trapezoid if hasattr(np, "trapezoid") else np.trapz)(
+        weights.reshape(-1, *([1] * (np.ndim(values) - 1))) * values, grid, axis=0
+    )
+    expected_c = integrate(grid)
+    expected_z = integrate(np.array(mean_z_c))
+    expected_zz = integrate(np.array(second_z_c))
+
+    nodes, quadrature = make_contrast_quadrature(rule="gauss_legendre", interval=(0.0, 2.0))
+    result = ppca_impl._posteriors_from_statistics(
+        stats,
+        contrast_mode="marginalize",
+        contrast_grid=nodes,
+        contrast_weights=quadrature,
+        contrast_mean=1.0,
+        contrast_variance=s2,
+    )
+    np.testing.assert_allclose(result.mean_c[0], expected_c, rtol=1e-3)
+    np.testing.assert_allclose(result.mean[0], expected_z, rtol=2e-3, atol=2e-3)
+    np.testing.assert_allclose(result.second_moment[0], expected_zz, rtol=2e-3, atol=2e-3)
+    c = result.mean_c[0]
+    np.testing.assert_allclose(result.likelihood_precision[0], c**2 * stats["H"][0], rtol=1e-12)
+    np.testing.assert_allclose(
+        result.likelihood_mean[0], np.linalg.solve(c**2 * stats["H"][0], c * stats["g"][0] - c**2 * stats["h"][0]),
+        rtol=1e-6,
+    )
+
+    # Without a contrast model: the Gaussian posterior of z given all the tilt images at c = 1; a noise scale
+    # tau is the noise variance multiplied by tau.
+    tau = 2.0
+    plain = ppca_impl._posteriors_from_statistics(
+        stats, contrast_mode="none", contrast_grid=None, contrast_weights=None, contrast_mean=1.0,
+        contrast_variance=np.inf, noise_scale=tau,
+    )  # fmt: skip
+    covariance = np.linalg.inv(np.eye(q) + AW.T @ AW / tau)
+    np.testing.assert_allclose(plain.mean[0], covariance @ (AW.T @ (y - Amu)) / tau, rtol=1e-10)
+    np.testing.assert_allclose(plain.mean_c, [1.0])
+
+
+def test_particles_of_fold_maps_fold_particles_to_parent_particles():
+    from recovar.ppca import ppca as ppca_impl
+
+    particle_of_image = np.array([0, 0, 1, 2, 1, 2, 3])
+    fold_images = np.array([2, 3, 4, 5])  # particles 1 and 2 of the parent
+    fold = SimpleNamespace(tilt_particles=[np.array([1, 3]), np.array([0, 2])])
+    np.testing.assert_array_equal(ppca_impl._particles_of_fold(fold, fold_images, particle_of_image), [2, 1])
+    split = SimpleNamespace(tilt_particles=[np.array([0, 1]), np.array([2, 3])])
+    with pytest.raises(ValueError, match="belong to particles"):
+        ppca_impl._particles_of_fold(split, fold_images, particle_of_image)
+
+
+def test_em_crossfit_gives_tilt_series_one_posterior_per_particle(monkeypatch):
+    ppca_impl, dataset, W_initial, _W_step, _B, seen = _crossfit_em_fixture(monkeypatch)
+    # Half-sets of the fixture: even and odd images. Particles keep their tilt images in one half-set.
+    particles = [np.array(p) for p in ([0, 2], [4, 6, 8], [1, 3], [5], [7, 9])]
+
+    def with_particles(indices):
+        indices = np.asarray(indices)
+        position = {int(i): j for j, i in enumerate(indices)}
+        local = [np.array([position[int(i)] for i in p]) for p in particles if int(p[0]) in position]
+        return SimpleNamespace(
+            indices=indices, volume_shape=(4, 4, 4), image_shape=(4, 4), tilt_series_flag=True, tilt_particles=local,
+            n_images=indices.size,
+        )  # fmt: skip
+
+    halfsets = [np.arange(0, 10, 2), np.arange(1, 10, 2)]
+    dataset.tilt_series_flag = True
+    dataset.tilt_particles = particles
+    dataset.n_images = 10
+    dataset.materialize_halfset_datasets = lambda: [with_particles(i) for i in halfsets]
+    dataset.subset = with_particles
+    parent_of_image = np.empty(10, dtype=np.int64)
+    for p, images in enumerate(particles):
+        parent_of_image[images] = p
+
+    def fake_statistics(fold, _mean, _U_half, *_args, **_kwargs):
+        # One row per particle of the fold; the row remembers its parent particle.
+        parents = np.array([parent_of_image[fold.indices[local[0]]] for local in fold.tilt_particles])
+        return {"H": np.zeros((parents.size, 2, 2)), "parent": parents}
+
+    calls = []
+
+    def fake_particle_posteriors(stats, **kwargs):
+        calls.append(kwargs)
+        parents = stats["parent"].astype(np.float64)
+        n = parents.size
+        return ppca_impl.LatentPosteriors(
+            mean=parents[:, None] * np.array([[1.0, 2.0]]),
+            second_moment=np.tile(np.eye(2), (n, 1, 1)),
+            mean_c=parents,
+            likelihood_mean=np.zeros((n, 2)),
+            likelihood_precision=np.tile(np.eye(2), (n, 1, 1)),
+        )
+
+    monkeypatch.setattr(ppca_impl, "_latent_statistics", fake_statistics)
+    monkeypatch.setattr(ppca_impl, "_posteriors_from_statistics", fake_particle_posteriors)
+    *_, posterior_info = ppca_impl.EM(
+        dataset,
+        np.zeros(64, dtype=np.complex64),
+        W_initial,
+        np.ones((64, 2), dtype=np.float32),
+        EM_iter=1,
+        return_posterior_info=True,
+        crossfit_images=np.arange(10),
+        crossfit_noise_scale=True,
+    )
+    particles_info = posterior_info["particles"]
+    np.testing.assert_array_equal(particles_info["mean_c"], np.arange(5))
+    # The means are rotated to the stored basis together: row p is p times row 1.
+    np.testing.assert_allclose(particles_info["mean"], np.arange(5)[:, None] * particles_info["mean"][1][None])
+    # The likelihood precision is that of the particle's own noise (times the noise scale of the latent statistic).
+    np.testing.assert_allclose(np.trace(particles_info["likelihood_precision"], axis1=1, axis2=2), 2 * 2.5, rtol=1e-6)
+    assert len(calls) == 2 and all(call["noise_scale"] == 2.5 for call in calls)
+    assert all(call["contrast_mode"] == calls[0]["contrast_mode"] for call in calls)
+
+
 def test_latent_statistics_add_up_over_the_tilt_images_of_a_particle(monkeypatch):
     from recovar.ppca import ppca as ppca_impl
 

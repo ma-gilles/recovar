@@ -121,6 +121,23 @@ def test_noise_model_default_follows_tilt_series(requested, tilt_series, expecte
 
 
 @pytest.mark.parametrize(
+    ("flags", "tilt_series", "expected"),
+    [
+        ([], True, True),
+        ([], False, False),
+        (["--no-shared_contrast_across_tilts"], True, False),
+        (["--shared_contrast_across_tilts"], True, True),
+        (["--shared_contrast_across_tilts"], False, True),
+    ],
+)
+def test_tilt_series_contrast_is_shared_by_the_tilts_of_a_particle_by_default(flags, tilt_series, expected):
+    parser = _parser_with_pipeline_args()
+    args = parser.parse_args(["particles.star", "--mask", "sphere", *flags])
+    args.tilt_series = tilt_series
+    assert pipeline_cmd._resolve_shared_tilt_contrast(args) is expected
+
+
+@pytest.mark.parametrize(
     ("noise_model", "new_noise_est", "premultiplied_ctf", "expected"),
     [
         ("radial_per_tilt", False, False, True),

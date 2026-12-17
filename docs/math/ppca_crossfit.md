@@ -332,12 +332,23 @@ its own (`_diagonalize_latent_covariance`).
 ## Tilt series
 
 The EM fits the loadings with one latent per tilt image, while the pipeline embeds one
-latent per particle. The statistics $H, g, h, t, \nu, |y|^2$ of a particle are the sums
-over its tilt images (`_latent_statistics`), and half-sets hold whole particles, so
-$\hat B$ is the cross-fitted covariance of the per-particle latent, with one contrast
-per particle when a contrast model is on. The embedding of tilt series is still the
-per-particle embedding of the pipeline with the joint basis: it takes the cross-fitted
-eigenvalues but keeps bias 3.
+latent per particle. The model of a particle with tilt images $j$ is
+
+$$y_j = c\, A_j(\mu + W z) + \varepsilon_j,\qquad z \sim N(0, I),\quad c \sim N(1, s^2),$$
+
+one latent and one contrast shared by its tilt images. Given $(z, c)$ the tilt images are
+independent, so the particle's likelihood is that of one image whose statistics
+$H, g, h, t, \nu, |y|^2$ are the sums over its tilt images (`_latent_statistics`). Half-sets
+hold whole particles, so $\hat B$ and $\hat s^2$ are the cross-fitted latent covariance and
+contrast prior of the particles.
+
+The posteriors are the same per-particle model: each particle of fold $k$ with the summed
+statistics along $P_{-k} W$, the prior $(\hat B, \hat s^2)$ and the noise scale $\hat\tau$
+(`_posteriors_from_statistics`, called from `EM`). The pipeline embeds tilt series with them
+when the contrast is shared by the tilt images of a particle, its default
+(`--shared_contrast_across_tilts`); with `--no-shared_contrast_across_tilts` (one contrast per
+tilt image) it keeps its own per-particle embedding with the joint basis, which takes the
+cross-fitted eigenvalues but keeps bias 3.
 
 ## More than two folds
 
