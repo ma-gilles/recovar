@@ -887,9 +887,7 @@ def test_per_component_shell_prior_is_the_posterior_second_moment_of_each_compon
     floor[3] = 7.0
 
     fraction = np.array([1.0, 0.25])
-    prior, tau2 = ppca_impl._per_component_shell_prior(
-        jnp.asarray(W), jnp.asarray(cov), volume_shape, floor, fraction
-    )
+    prior, tau2 = ppca_impl._per_component_shell_prior(jnp.asarray(W), jnp.asarray(cov), volume_shape, floor, fraction)
 
     shell = _half_volume_shells(ppca_impl, volume_shape, n_shells)
     expected = np.zeros((q, n_shells))
@@ -990,7 +988,9 @@ def test_mackay_update_approaches_the_shell_maximum_likelihood_far_faster_than_e
             posterior_variance = 1.0 / (a + 1.0 / tau2[shell])
             mean = (posterior_variance * b).astype(np.complex64)[:, None]
             cov = np.bincount(shell, weights=posterior_variance, minlength=n_shells) / np.maximum(count, 1)
-            ratio = np.bincount(shell, weights=posterior_variance / tau2[shell], minlength=n_shells) / np.maximum(count, 1)
+            ratio = np.bincount(shell, weights=posterior_variance / tau2[shell], minlength=n_shells) / np.maximum(
+                count, 1
+            )
             _, new = ppca_impl._per_component_shell_prior(
                 jnp.asarray(mean), jnp.asarray(cov[:, None, None].astype(np.float32)), volume_shape,
                 np.zeros(n_shells), np.ones(1), prior_fraction=ratio[:, None] if update == "mackay" else None,
@@ -1135,6 +1135,27 @@ def test_em_batch_size_keeps_the_per_image_backprojection_index_in_32_bits(box, 
     assert batch == min(200, max_images_per_image_backproject(half_volume_size))
     # One more image than the limit would overflow.
     assert half_volume_size * (max_images_per_image_backproject(half_volume_size) + 1) >= 2**31
+
+
+@pytest.mark.parametrize(
+    "box, components, budget_gb, expected",
+    [(192, 10, 80.0, 200), (192, 10, 15.0, 132), (256, 10, 15.0, 16), (128, 10, 15.0, 200), (192, 30, 15.0, 16)],
+)
+def test_em_batch_size_fits_one_step_in_half_the_gpu_budget(box, components, budget_gb, expected):
+    """The batch is the largest whose predicted step memory is half the budget, between 16 and 200 images.
+
+    Box 192, 10 components, 200 images ran out of memory in a 13.9 GB pool (2026-12-16)."""
+    from recovar.ppca import ppca as ppca_impl
+
+    half_volume_size = box * box * (box // 2 + 1)
+    batch = ppca_impl._em_batch_size((box, box, box), components, budget_gb)
+    assert batch == expected
+    assert batch == ppca_impl._em_batch_size((box, box, box), components, budget_gb, requested=batch)
+    if 16 < batch < 200:
+        half = 0.5 * budget_gb * 1e9
+        assert ppca_impl._em_step_memory_bytes(half_volume_size, components, batch) <= half
+        assert ppca_impl._em_step_memory_bytes(half_volume_size, components, batch + 1) > half
+    assert ppca_impl._em_batch_size((box, box, box)) >= batch
 
 
 @pytest.mark.parametrize("refinement", [{"refitb_every": 1}, {"projcov_every": 1}])

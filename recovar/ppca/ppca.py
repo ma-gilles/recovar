@@ -1142,18 +1142,73 @@ def batch_unvec(x):
     return x.reshape(-1, n, n).swapaxes(-1, -2)
 
 
-def _em_batch_size(volume_shape, requested=200):
-    """Images per EM batch: ``requested``, lowered where the per-image backprojection would overflow.
+# Device memory of one EM step, in bytes per half-volume voxel (measured 2026-12-16 on an A100 at fitting box 192 with
+# 10 components: peak live memory 7.1-8.4 GiB with 200 images per batch, 5.3-6.5 GiB with 100 and 5.1-6.5 GiB with 50,
+# where terms that do not depend on the batch set the peak). The accumulators and loadings take about three copies of
+# the float32 upper-triangle LHS (T = q(q+1)/2 entries) and eight complex64 q-columns; each image of a batch takes its
+# float32 backprojected CTF² column plus image-sized arrays. The model under-predicts small batches by about 1 GiB at
+# this box, which the budget fraction below covers.
+_EM_BYTES_PER_VOXEL_PER_TRI_ENTRY = 3 * 4
+_EM_BYTES_PER_VOXEL_PER_COMPONENT = 8 * 8
+_EM_BYTES_PER_VOXEL_PER_IMAGE = 6
+# Fraction of the GPU budget one EM step may plan for. The fold fits of the cross-fit run while the joint fit's state
+# is resident, and the per-image backprojection needs one contiguous buffer: with 200 images at box 192 (a 2.7 GiB
+# buffer) the fold fit failed in a preallocated 13.9 GB pool whose peak live memory was 8.4 GiB.
+_EM_BUDGET_FRACTION = 0.5
+_EM_MIN_BATCH = 16
+
+
+def _em_step_memory_bytes(half_volume_size, n_components, batch_size):
+    """Predicted peak device memory of one EM step (see the constants above)."""
+    tri = n_components * (n_components + 1) // 2
+    fixed = half_volume_size * (
+        tri * _EM_BYTES_PER_VOXEL_PER_TRI_ENTRY + n_components * _EM_BYTES_PER_VOXEL_PER_COMPONENT
+    )
+    return fixed + batch_size * half_volume_size * _EM_BYTES_PER_VOXEL_PER_IMAGE
+
+
+def _em_batch_size(volume_shape, n_components=None, gpu_memory_gb=None, requested=200):
+    """Images per EM batch: ``requested``, lowered where the per-image backprojection would overflow
+    or where one EM step would not fit in half of the GPU memory budget.
 
     The LHS accumulation backprojects every image of a batch into its own half-volume column
     (:func:`recovar.cuda_backproject.per_image_backproject`), whose kernel index is 32-bit. With 200
     images that overflows from a fitting box of about 278 upwards (seen as CUDA_ERROR_ILLEGAL_ADDRESS
     at box 318).
+
+    With ``n_components`` and ``gpu_memory_gb`` (the pipeline's effective budget), the batch is the
+    largest whose predicted step memory (:func:`_em_step_memory_bytes`) is at most
+    ``_EM_BUDGET_FRACTION`` of the budget, and at least ``_EM_MIN_BATCH`` images. The batch size only
+    changes the order of the float32 sums over images.
     """
     from recovar.cuda_backproject import max_images_per_image_backproject
 
     half_volume_size = int(np.prod(ftu.volume_shape_to_half_volume_shape(tuple(volume_shape))))
-    return int(min(requested, max_images_per_image_backproject(half_volume_size)))
+    batch = int(min(requested, max_images_per_image_backproject(half_volume_size)))
+    if n_components is None or gpu_memory_gb is None:
+        return batch
+    allowed = _EM_BUDGET_FRACTION * float(gpu_memory_gb) * 1e9
+    fixed = _em_step_memory_bytes(half_volume_size, n_components, 0)
+    fitting = int((allowed - fixed) // (half_volume_size * _EM_BYTES_PER_VOXEL_PER_IMAGE))
+    if fitting < batch:
+        batch = max(_EM_MIN_BATCH, fitting)
+        logger.info(
+            "PPCA: %d images per EM batch for a %.1f GB GPU budget (predicted step memory %.1f GB, box %s, %d components)",
+            batch,
+            float(gpu_memory_gb),
+            _em_step_memory_bytes(half_volume_size, n_components, batch) / 1e9,
+            "x".join(str(int(n)) for n in volume_shape),
+            n_components,
+        )
+        if fitting < _EM_MIN_BATCH:
+            logger.warning(
+                "PPCA: one EM step is predicted to need %.1f GB, more than half of the %.1f GB GPU budget; "
+                "it may run out of memory. A smaller --ppca-zdim or a coarser fitting resolution "
+                "(--ppca-downsample-resolution) lowers it.",
+                _em_step_memory_bytes(half_volume_size, n_components, batch) / 1e9,
+                float(gpu_memory_gb),
+            )
+    return batch
 
 
 def _rotate_posteriors_to_basis(expected_zs, second_moment_zs, Vt):
@@ -1928,10 +1983,7 @@ def _crossfit_latent_model(
         U_real, s_fit, _ = _orthonormalize_W_to_basis_multimask(W_half, volume_shape, pc_mask_assignment)
     q = U_real.shape[0]
     projected, aligned, cosines = zip(
-        *(
-            _fold_span_bases(loadings, U_real, volume_shape, pc_mask_assignment)
-            for _, loadings in datasets_and_loadings
-        )
+        *(_fold_span_bases(loadings, U_real, volume_shape, pc_mask_assignment) for _, loadings in datasets_and_loadings)
     )
     parts = [
         _latent_statistics(
@@ -2191,9 +2243,13 @@ def EM(
     if pc_prior_update != "em" and pc_prior != "ml":
         raise ValueError(f"pc_prior_update={pc_prior_update!r} updates the per-component prior: it needs pc_prior='ml'")
     if pc_prior != "shared" and not loading_uncertainty:
-        raise ValueError(f"pc_prior={pc_prior!r} needs loading_uncertainty: its update uses the posterior covariance of W")
+        raise ValueError(
+            f"pc_prior={pc_prior!r} needs loading_uncertainty: its update uses the posterior covariance of W"
+        )
     if pc_prior != "shared" and (projcov_every > 0 or refitb_every > 0):
-        raise ValueError(f"pc_prior={pc_prior!r} cannot be combined with the projected-covariance or RefitB rotations of W")
+        raise ValueError(
+            f"pc_prior={pc_prior!r} cannot be combined with the projected-covariance or RefitB rotations of W"
+        )
     covariance_datasets = None
     if crossfit_images is not None:
         if fit_datasets is not None:
@@ -2257,9 +2313,9 @@ def EM(
         # basis, so a column no longer belongs to the mask it was assigned to.
         raise ValueError("PPCA projected-covariance and RefitB refinements do not support a multi-mask fit")
     # Larger batches amortize per-batch overhead (kernel launches, backprojection).
-    # 200 is optimal for 256³/20 PCs on 80 GB GPU (~37 GB peak, 4.6 ms/img).
-    # Smaller grids use less memory so the same batch size is safe.
-    batch_size = _em_batch_size(volume_shape)
+    # 200 is optimal for 256³/20 PCs on 80 GB GPU (~37 GB peak, 4.6 ms/img); smaller GPUs take
+    # smaller batches (_em_batch_size).
+    batch_size = _em_batch_size(volume_shape, basis_size, gpu_memory_to_use)
     W = W_initial
 
     # Keep the raw Fourier mean here. EM_step/EM_step_half precompute cubic
@@ -2360,7 +2416,12 @@ def EM(
                 logger.info(
                     "  iter %d: per-component prior, variance at shell 10 / last shell of each component: %s",
                     iter_i,
-                    " ".join(f"{a:.1e}/{b:.1e}" for a, b in zip(pc_prior_shells[:, min(10, pc_prior_shells.shape[1] - 1)], pc_prior_shells[:, -1])),
+                    " ".join(
+                        f"{a:.1e}/{b:.1e}"
+                        for a, b in zip(
+                            pc_prior_shells[:, min(10, pc_prior_shells.shape[1] - 1)], pc_prior_shells[:, -1]
+                        )
+                    ),
                 )
             elif pc_prior == "fixed" and iter_i >= pc_prior_start:
                 W_prior = pc_prior_fixed
