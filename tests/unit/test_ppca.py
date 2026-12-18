@@ -2429,3 +2429,106 @@ def test_em_rejects_an_unknown_tilt_latent():
 
     with pytest.raises(ValueError, match="tilt_latent must be"):
         ppca_impl.EM(None, None, np.zeros((8, 2)), np.ones((8, 2)), tilt_latent="tilt")
+
+
+def test_mean_contrast_posterior_is_the_joint_gaussian_of_contrast_and_latent():
+    """y = c m + B z + noise: the moments are those of the Gaussian in (c, z), solved densely here."""
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(21)
+    n, d, q = 3, 40, 2
+    prior_mean, prior_variance = 1.0, 0.09
+    B = rng.normal(size=(n, d, q))
+    m = rng.normal(size=(n, d))
+    y = rng.normal(size=(n, d)) + 1.3 * m
+    H = np.einsum("ndk,ndl->nkl", B, B)
+    g, h = np.einsum("ndk,nd->nk", B, y), np.einsum("ndk,nd->nk", B, m)
+    t, nu = np.einsum("nd,nd->n", y, m), np.einsum("nd,nd->n", m, m)
+
+    out = ppca_impl._mean_contrast_posterior(
+        *(jnp.asarray(x, dtype=np.float64) for x in (H, g, h, t, nu)), prior_mean, prior_variance
+    )
+    mean_c, second_c, mean_z, mean_cz, second_z = (np.asarray(x, dtype=np.float64) for x in out)
+
+    for i in range(n):
+        design = np.concatenate([m[i][:, None], B[i]], axis=1)  # y = design @ (c, z) + noise
+        precision = design.T @ design + np.diag([1.0 / prior_variance, *np.ones(q)])
+        covariance = np.linalg.inv(precision)
+        mean = covariance @ (design.T @ y[i] + np.array([prior_mean / prior_variance, *np.zeros(q)]))
+        second = covariance + np.outer(mean, mean)
+        np.testing.assert_allclose(mean_c[i], mean[0], rtol=1e-4)
+        np.testing.assert_allclose(second_c[i], second[0, 0], rtol=1e-4)
+        np.testing.assert_allclose(mean_z[i], mean[1:], rtol=1e-4, atol=1e-6)
+        np.testing.assert_allclose(mean_cz[i], second[0, 1:], rtol=1e-4, atol=1e-6)
+        np.testing.assert_allclose(second_z[i], second[1:, 1:], rtol=1e-4, atol=1e-6)
+
+
+def test_undetermined_loadings_bias_the_particle_contrast_low_but_not_the_mean_contrast():
+    """Loadings known only through a wide posterior, images with little signal (m^H m about 20): with
+    y = c A (mu + W z) the evidence of the latent falls with c (as c^-q) and pulls the contrast far below
+    the truth; with y = c A mu + A W z it does not."""
+    from recovar.ppca import contrast_posterior
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(31)
+    q = 6
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=64, basis_size=q)
+    d["W_half"] = jnp.zeros_like(d["W_half"])  # nothing learned yet
+    d["translations"] = np.zeros_like(np.asarray(d["translations"]))
+    # Scale the mean so that each whitened projection has m^H m = 20 on average, then draw
+    # images = contrast * projection + unit whitened noise.
+    nu = _per_image_statistics(d)[4]
+    d["mean_full"] = d["mean_full"] * np.sqrt(20.0 / np.mean(nu)).astype(np.float32)
+    whitened_mean = np.asarray(_e_step_inner_outputs(d, compute_ll=False)[4])
+    truth = 1.0 + 0.2 * rng.standard_normal(64)
+    noise = (rng.normal(size=whitened_mean.shape) + 1j * rng.normal(size=whitened_mean.shape)) / np.sqrt(2.0)
+    whitened = truth[:, None] * whitened_mean + noise
+    d["images_half"] = (whitened * np.sqrt(np.asarray(d["noise_variance_half"]))).astype(np.complex64)
+
+    n_shells = ppca_impl._n_loading_covariance_shells(d["image_shape"])
+    cov_shell = jnp.asarray(np.tile(1.0e3 * np.eye(q, dtype=np.float32), (n_shells, 1, 1)))
+    nodes, weights = contrast_posterior.make_contrast_quadrature(rule="gauss_legendre", interval=(0.0, 2.0))
+    kwargs = dict(
+        contrast_mode="marginalize", contrast_grid=jnp.asarray(nodes), contrast_weights=jnp.asarray(weights),
+        contrast_mean=1.0, contrast_variance=0.25, loading_cov_shell=cov_shell,
+    )  # fmt: skip
+
+    particle = np.asarray(_run_e_step_no_stats(d, **kwargs)[6])
+    mean_only = np.asarray(_run_e_step_no_stats(d, contrast_scales="mean", **kwargs)[6])
+
+    _H, _g, _h, t, nu, _y = _per_image_statistics(d)
+    least_squares = (t + 1.0 / 0.25) / (nu + 1.0 / 0.25)  # posterior mean of c when W = 0
+    np.testing.assert_allclose(mean_only, least_squares, rtol=1e-3)
+    assert abs(np.mean(mean_only) - 1.0) < 0.1
+    assert np.mean(particle) < 0.8
+
+
+def test_E_M_step_batch_half_mean_contrast_with_groups():
+    """Groups and the mean-only contrast: one Gaussian posterior per group from the summed statistics."""
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(41)
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=5, basis_size=2)
+    d = _give_images_a_contrast(d, [0.7, 0.7, 1.3, 1.3, 1.3], rng)
+    group_ids = np.array([0, 0, 1, 1, 1], dtype=np.int32)
+    moments = {}
+    _, _, ez, smz, _, _, mean_c, _, _, _ = _run_e_step_no_stats(
+        d, group_ids=group_ids, contrast_mode="marginalize", contrast_scales="mean", contrast_variance=0.09,
+        moments_out=moments,
+    )  # fmt: skip
+
+    stats = _per_image_statistics(d)
+    summed = [np.stack([x[group_ids == k].sum(0) for k in range(2)]) for x in stats[:5]]
+    reference = ppca_impl._mean_contrast_posterior(*(jnp.asarray(x, dtype=np.float32) for x in summed), 1.0, 0.09)
+    np.testing.assert_allclose(np.asarray(mean_c), np.asarray(reference[0])[group_ids], rtol=2e-3)
+    np.testing.assert_allclose(np.asarray(moments["second_moment_c"]), np.asarray(reference[1])[group_ids], rtol=2e-3)
+    np.testing.assert_allclose(np.asarray(ez), np.asarray(reference[2])[group_ids], rtol=2e-3, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(smz), np.asarray(reference[4])[group_ids], rtol=2e-3, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(mean_c), [0.7, 0.7, 1.3, 1.3, 1.3], atol=0.1)
+
+
+def test_em_rejects_an_unknown_contrast_scaling():
+    from recovar.ppca import ppca as ppca_impl
+
+    with pytest.raises(ValueError, match="contrast_scales must be"):
+        ppca_impl.EM(None, None, np.zeros((8, 2)), np.ones((8, 2)), contrast_scales="both")

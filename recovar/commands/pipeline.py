@@ -570,6 +570,18 @@ def add_args(parser: argparse.ArgumentParser):
         ),
     )
     adv.add_argument(
+        "--ppca-fit-contrast",
+        dest="ppca_fit_contrast",
+        choices=("particle", "mean"),
+        default="particle",
+        help=(
+            "PPCA fit of the components with contrast correction: 'particle' scales the whole particle by its "
+            "contrast, y = c A (mu + W z); 'mean' scales the mean only, y = c A mu + A W z, and lets the latent "
+            "carry the amplitude of the deviation. The embedding uses y = c A (mu + W z) in both cases. "
+            "Default particle."
+        ),
+    )
+    adv.add_argument(
         "--ppca-tilt-latent",
         dest="ppca_tilt_latent",
         choices=("image", "particle"),
@@ -1589,6 +1601,7 @@ def _run_ppca_refinement(
             pc_prior=str(getattr(args, "ppca_pc_prior", "shared")),
             pc_prior_start=int(getattr(args, "ppca_pc_prior_start", 4)),
             tilt_latent=str(getattr(args, "ppca_tilt_latent", "image")),
+            contrast_scales=str(getattr(args, "ppca_fit_contrast", "particle")),
             pc_prior_update=str(getattr(args, "ppca_pc_prior_update", "em")),
             crossfit_images=(
                 _select_ppca_crossfit_images(fit_dataset, n_crossfit_covariance_images) if crossfit else None
@@ -2350,6 +2363,7 @@ def standard_recovar_pipeline(args):
                 "ppca_pc_prior": str(getattr(args, "ppca_pc_prior", "shared")),
                 "ppca_pc_prior_start": int(getattr(args, "ppca_pc_prior_start", 4)),
                 "ppca_tilt_latent": str(getattr(args, "ppca_tilt_latent", "image")),
+                "ppca_fit_contrast": str(getattr(args, "ppca_fit_contrast", "particle")),
                 "ppca_pc_prior_update": str(getattr(args, "ppca_pc_prior_update", "em")),
                 "embedding_source": ppca_result["embedding_source"],
             }

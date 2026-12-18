@@ -206,6 +206,7 @@ def E_M_step_batch_half(
     loading_cov_shell=None,
     moments_out=None,
     group_ids=None,
+    contrast_scales="particle",
 ):
     """Half-spectrum, upper-triangular-LHS variant of :func:`E_M_step_batch`.
 
@@ -225,6 +226,10 @@ def E_M_step_batch_half(
     latent variable and one contrast, as the tilt images of a cryo-ET particle do. Their
     statistics add up, the posterior is that of the group, and every image enters the M-step
     sums with the posterior moments of its group. The moments are still returned per image.
+
+    ``contrast_scales`` (with a contrast model): ``"particle"`` is ``y = c A (mu + W z)``, solved
+    by quadrature over ``c``. ``"mean"`` is ``y = c A mu + A W z``: the contrast multiplies the
+    mean only and the latent carries the amplitude of the deviation (:func:`_mean_contrast_posterior`).
     """
     basis_size = W_half.shape[1]
     tri_i, tri_j = np.triu_indices(basis_size)
@@ -297,6 +302,25 @@ def E_M_step_batch_half(
         second_moment_czz = second_moment_zs
         mean_c = jnp.ones(expected_zs.shape[0])
         second_moment_c = mean_c
+    elif contrast_scales == "mean":
+        mean_c, second_moment_c, expected_zs, mean_c2z, second_moment_zs = _mean_contrast_posterior(
+            H_latent, g_latent, h_latent, t_latent, nu_latent, contrast_mean, contrast_variance
+        )
+        # M-step sums of y = c A mu + A W z: lhs CTF^2 E[z z^T], rhs CTF y E[z]^T - CTF A mu E[c z]^T.
+        mean_cz, second_moment_czz = expected_zs, second_moment_zs
+        if group_ids is not None:
+            mean_c, second_moment_c, expected_zs, mean_cz, mean_c2z, second_moment_zs, second_moment_czz = (
+                moment[group_ids]
+                for moment in (
+                    mean_c,
+                    second_moment_c,
+                    expected_zs,
+                    mean_cz,
+                    mean_c2z,
+                    second_moment_zs,
+                    second_moment_czz,
+                )
+            )
     else:
         if eigenvalues is None:
             eigenvalues = jnp.ones(basis_size)
@@ -891,6 +915,39 @@ def _iter_processed_batches_half(experiment_dataset, batch_size):
         )
 
 
+@jax.jit
+def _mean_contrast_posterior(H, g, h, t, nu, contrast_mean, contrast_variance):
+    """Posterior moments of ``(c, z)`` for ``y = c m + B z + noise``, ``z ~ N(0, I)``, ``c ~ N(c0, s2)``.
+
+    Whitened statistics, one row per image (or group): ``H = B^H B`` (plus the loading-covariance
+    precision), ``g = B^H y``, ``h = B^H m``, ``t = y^H m``, ``nu = m^H m``. ``(c, z)`` is jointly
+    Gaussian with precision ``[[nu + 1/s2, h^T], [h, I + H]]`` and linear term ``[t + c0/s2, g]``.
+    Unlike ``y = c (m + B z)`` the evidence of the latent does not depend on ``c``, so components
+    whose loadings are still undetermined do not pull the contrast down.
+
+    Returns ``E[c]``, ``E[c^2]``, ``E[z]``, ``E[c z]``, ``E[z z^T]``.
+    """
+    q = H.shape[-1]
+    prior_precision = jnp.where(jnp.isfinite(contrast_variance), 1.0 / contrast_variance, 0.0)
+    A = jnp.linalg.inv(H + jnp.eye(q, dtype=H.dtype)[None])
+    Ah = jnp.einsum("bkl,bl->bk", A, h)
+    Ag = jnp.einsum("bkl,bl->bk", A, g)
+    # Rows without data (unused group slots) and no contrast prior have zero precision.
+    precision_c = jnp.maximum(nu + prior_precision - jnp.einsum("bk,bk->b", h, Ah), 1e-30)
+    variance_c = 1.0 / precision_c
+    mean_c = variance_c * (t + contrast_mean * prior_precision - jnp.einsum("bk,bk->b", h, Ag))
+    mean_z = Ag - mean_c[:, None] * Ah
+    covariance_cz = -variance_c[:, None] * Ah
+    covariance_z = A + variance_c[:, None, None] * Ah[:, :, None] * Ah[:, None, :]
+    return (
+        mean_c,
+        variance_c + mean_c**2,
+        mean_z,
+        covariance_cz + mean_c[:, None] * mean_z,
+        covariance_z + mean_z[:, :, None] * mean_z[:, None, :],
+    )
+
+
 def _particle_of_each_image(dataset):
     """Particle of every image of a tilt-series dataset (indices local to ``dataset``)."""
     particle_of_image = np.full(dataset.n_images, -1, dtype=np.int64)
@@ -926,6 +983,7 @@ def EM_step_half(
     loading_cov_shell=None,
     extras_out=None,
     tilt_latent="image",
+    contrast_scales="particle",
 ):
     """Half-spectrum EM step for L2-regularized PPCA.
 
@@ -1044,6 +1102,7 @@ def EM_step_half(
                 loading_cov_shell=loading_cov_shell,
                 moments_out=_moments,
                 group_ids=group_ids,
+                contrast_scales=contrast_scales,
             )
             second_moment_cs.append(np.array(_moments["second_moment_c"]))
             expected_zs.append(np.array(ez_batch))
@@ -2280,6 +2339,7 @@ def EM(
     pc_prior_update="em",
     pc_prior_fixed=None,
     tilt_latent="image",
+    contrast_scales="particle",
 ):
     """Run EM for L2-regularized PPCA.
 
@@ -2339,6 +2399,11 @@ def EM(
             every image keeps (fewer images, less evidence), the span the fold's images are scored
             with then misses those components, and their coordinates are undetermined
             (docs/math/ppca_crossfit.md).
+        contrast_scales: What the contrast multiplies in the fit of the loadings. ``"particle"``:
+            ``y = c A (mu + W z)``. ``"mean"``: ``y = c A mu + A W z``, where the latent carries the
+            amplitude of the deviation from the mean; the posterior of ``(c, z)`` is then Gaussian
+            and the contrast is not biased low by components whose loadings are undetermined. The
+            cross-fitted latent model and its posteriors always use ``y = c A (mu + W z)``.
         tilt_latent: Tilt series only. ``"image"``: every tilt image is an independent sample in
             the fit, with its own latent variable and contrast. ``"particle"``: the tilt images of
             a particle share one latent variable and one contrast, the model the cross-fit and
@@ -2385,6 +2450,8 @@ def EM(
         raise ValueError(f"pc_prior_start must not be negative, got {pc_prior_start}")
     if tilt_latent not in ("image", "particle"):
         raise ValueError(f"tilt_latent must be 'image' or 'particle', got {tilt_latent!r}")
+    if contrast_scales not in ("particle", "mean"):
+        raise ValueError(f"contrast_scales must be 'particle' or 'mean', got {contrast_scales!r}")
     if pc_prior_update not in ("em", "mackay"):
         raise ValueError(f"pc_prior_update must be 'em' or 'mackay', not {pc_prior_update!r}")
     if pc_prior_update != "em" and pc_prior != "ml":
@@ -2424,6 +2491,7 @@ def EM(
             pc_prior_start=pc_prior_start,
             pc_prior_update=pc_prior_update,
             tilt_latent=tilt_latent,
+            contrast_scales=contrast_scales,
         )
         if projcov_every > 0 or refitb_every > 0:
             raise ValueError("cross-fitting cannot be combined with the projected-covariance or RefitB refinements")
@@ -2543,6 +2611,7 @@ def EM(
             loading_cov_shell=loading_cov_shell,
             extras_out=_step_extras if loading_uncertainty else None,
             tilt_latent=tilt_latent,
+            contrast_scales=contrast_scales,
         )
         posterior_info = {"mean_c": np.asarray(mean_c, dtype=np.float32)}
         if loading_uncertainty:
