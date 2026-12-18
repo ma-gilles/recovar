@@ -494,6 +494,26 @@ def test_build_ppca_embedding_outputs_stores_the_posterior_precision():
     np.testing.assert_allclose(contrasts_noreg[2], mean_c)
 
 
+def test_build_ppca_embedding_outputs_with_every_component_switched_off():
+    # At very low signal-to-noise the per-component prior switches every component off: eigenvalues
+    # near zero (some exactly zero), posteriors equal to the prior. The outputs must stay finite.
+    n_images, q = 4, 3
+    expected_zs = np.zeros((n_images, q), dtype=np.float32)
+    second_moment_zs = np.broadcast_to(np.eye(q, dtype=np.float32), (n_images, q, q)).copy()
+    eigenvalues = np.array([1e-29, 1e-41, 0.0], dtype=np.float32)
+
+    coords, _, precision, _, _, _ = pipeline_cmd._build_ppca_embedding_outputs(
+        expected_zs, second_moment_zs, np.ones(n_images, dtype=np.float32), q, eigenvalues=eigenvalues
+    )
+
+    np.testing.assert_array_equal(coords[q], 0.0)
+    assert np.all(np.isfinite(precision[q]))
+    floor = pipeline_cmd._PPCA_EIGENVALUE_FLOOR
+    np.testing.assert_allclose(
+        precision[q][0], np.diag(1.0 / np.maximum(eigenvalues.astype(np.float64), floor)), rtol=1e-5
+    )
+
+
 def test_run_ppca_refinement_uses_hybrid_shell_prior(monkeypatch):
     fake_dataset = SimpleNamespace(volume_shape=(2, 2, 2), volume_size=8, grid_size=2, voxel_size=1.0)
     means = SimpleNamespace(combined=np.zeros(8, dtype=np.complex64))
@@ -707,7 +727,9 @@ def test_run_ppca_refinement_fits_complement_components(monkeypatch):
     assert calls["prior_npc"] == 5
     # The shell variance is shared within a mask: 1/3 per complement component, 1/2 per focus component,
     # as in a fit of the focus mask alone (the estimate above is 1/5 of the shell variance per component).
-    np.testing.assert_allclose(calls["W_prior"], np.ones((8, 1)) * np.array([5 / 3, 5 / 3, 5 / 3, 5 / 2, 5 / 2]), rtol=1e-6)
+    np.testing.assert_allclose(
+        calls["W_prior"], np.ones((8, 1)) * np.array([5 / 3, 5 / 3, 5 / 3, 5 / 2, 5 / 2]), rtol=1e-6
+    )
     np.testing.assert_array_equal(calls["em_kwargs"]["pc_mask_assignment"], [0, 0, 0, 1, 1])
     assert calls["em_kwargs"]["masks"].shape == (2, *shape)
     embedded_u, embedded_s, embedding_mask, rest = calls["embed"]

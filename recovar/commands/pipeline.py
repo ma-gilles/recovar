@@ -1260,6 +1260,12 @@ def _make_ppca_initial_loading(volume_size, basis_size, seed=0, init_scale=0.01,
     return W_half
 
 
+# A fit whose largest eigenvalue is below this fraction of the power of the mean found no heterogeneity.
+_PPCA_NO_SIGNAL_FRACTION = 1e-12
+# Eigenvalues below this are treated as this value when coordinates are rescaled by sqrt(eigenvalue).
+_PPCA_EIGENVALUE_FLOOR = 1e-30
+
+
 def _rescale_ppca_posteriors(expected_zs, second_moment_zs, eigenvalues):
     """Map PPCA latents into the covariance-PCA coordinate convention.
 
@@ -1294,12 +1300,18 @@ def _build_ppca_embedding_outputs(
     ``latent_precision``.
     """
     latent_size = basis_size if latent_size is None else latent_size
-    coords, covariances = _rescale_ppca_posteriors(
-        np.asarray(expected_zs)[:, :basis_size],
-        np.asarray(second_moment_zs)[:, :basis_size, :basis_size],
-        np.asarray(eigenvalues)[:basis_size],
-    )
-    precisions = np.linalg.inv(covariances.astype(np.float64))
+    expected_zs = np.asarray(expected_zs)[:, :basis_size]
+    second_moment_zs = np.asarray(second_moment_zs)[:, :basis_size, :basis_size]
+    coords, _ = _rescale_ppca_posteriors(expected_zs, second_moment_zs, np.asarray(eigenvalues)[:basis_size])
+    # Precision of x = sqrt(lambda) z from the covariance of z, in float64: the covariance of x of a
+    # component the fit switched off (eigenvalue near zero) underflows in float32 and cannot be inverted.
+    scale = np.sqrt(np.maximum(np.asarray(eigenvalues, dtype=np.float64)[:basis_size], _PPCA_EIGENVALUE_FLOOR))
+    mean_z = np.asarray(expected_zs, dtype=np.complex128)
+    covariance_z = (
+        np.asarray(second_moment_zs, dtype=np.complex128) - np.einsum("ni,nj->nij", mean_z, np.conj(mean_z))
+    ).real
+    precisions = np.linalg.inv(0.5 * (covariance_z + np.swapaxes(covariance_z, -1, -2)))
+    precisions = precisions / (scale[None, :, None] * scale[None, None, :])
     precisions = (0.5 * (precisions + np.swapaxes(precisions, -1, -2))).astype(np.float32)
     if not np.all(np.isfinite(precisions)):
         raise ValueError("non-finite posterior precision of the PPCA latents")
@@ -1310,7 +1322,6 @@ def _build_ppca_embedding_outputs(
     coords_noreg, precision_noreg = dict(latent_coords), dict(latent_precision)
     if likelihood is not None:
         # Estimate and precision with no latent prior, in the same coordinates x = sqrt(lambda) z.
-        scale = np.sqrt(np.maximum(np.asarray(eigenvalues, dtype=np.float64)[:basis_size], 1e-30))
         mean_z, precision_z = (np.asarray(a, dtype=np.float64) for a in likelihood)
         coords_noreg = {latent_size: (mean_z[:, :basis_size] * scale[None, :]).astype(np.float32)}
         precision_noreg = {
@@ -1584,6 +1595,15 @@ def _run_ppca_refinement(
             ),
             crossfit_folds=n_crossfit_folds,
             crossfit_noise_scale=crossfit_noise_scale,
+        )
+
+    mean_power = float(np.sum(np.abs(np.asarray(fit_mean)) ** 2))
+    if not np.any(np.asarray(S_ppca, dtype=np.float64) > _PPCA_NO_SIGNAL_FRACTION * mean_power):
+        logger.warning(
+            "PPCA: every component was switched off (largest eigenvalue %.3g, power of the mean %.3g): no "
+            "heterogeneity was found above the noise. The embedding is zero for every image.",
+            float(np.max(np.asarray(S_ppca))),
+            mean_power,
         )
 
     if target_size < source_size:
