@@ -2042,6 +2042,61 @@ def test_fit_latent_covariance_noise_scale_is_at_least_one(contrast_std):
     np.testing.assert_allclose(fit.B, plain.B, rtol=1e-12)
 
 
+@pytest.mark.parametrize("contrast_std", [0.0, 0.2])
+def test_fit_latent_covariance_noise_scale_is_a_stationary_point_of_the_likelihood(contrast_std):
+    """The EM step of the noise scale stops where the likelihood of the statistic is flat in it.
+
+    The likelihood is computed here from the Gaussian law of the statistic, ``s | c ~ N(c Gamma e_0,
+    c^2 Gamma_z B Gamma_z^T + tau Gamma)``, without the posterior moments the EM step uses.
+    """
+    from recovar.ppca import ppca as ppca_impl
+    from recovar.ppca.contrast_posterior import make_contrast_quadrature
+
+    q = 3
+    stats, _ = _statistics_with_scaled_noise(4000, q, 3.0, contrast_std, seed=3)
+    nodes, weights = np.ones(1), np.ones(1)
+    arguments = {}
+    if contrast_std > 0:
+        nodes, weights = (np.array(x) for x in make_contrast_quadrature("gauss_legendre", (0.0, 2.0), 24))
+        arguments = dict(
+            contrast_mode="marginalize",
+            contrast_grid=nodes,
+            contrast_weights=weights,
+            contrast_variance=0.1,
+            learn_contrast_prior=True,
+        )
+    fit = ppca_impl._fit_latent_covariance(stats, np.eye(q), learn_noise_scale=True, **arguments)
+    assert fit.noise_scale > 2.0
+
+    H, h = stats["H"].astype(np.float64), stats["h"].astype(np.float64)
+    if contrast_std > 0:
+        gram = np.block([[stats["nu"][:, None, None], h[:, None, :]], [h[:, :, None], H]])
+        statistic = np.concatenate([stats["t"][:, None], stats["g"]], axis=1)
+        log_prior = -0.5 * (nodes - 1.0) ** 2 / fit.contrast_variance
+    else:
+        gram, statistic, log_prior = H, stats["g"] - h, np.zeros(1)
+    loadings = gram[:, :, -q:]
+    signal = np.einsum("nik,kl,njl->nij", loadings, fit.B, loadings)
+
+    def log_likelihood(noise_scale):
+        per_node = []
+        for c in nodes:
+            covariance = c**2 * signal + noise_scale * gram
+            residual = statistic - (c * gram[:, :, 0] if contrast_std > 0 else 0.0)
+            solved = np.linalg.solve(covariance, residual[..., None])[..., 0]
+            per_node.append(-0.5 * (np.linalg.slogdet(covariance)[1] + np.sum(residual * solved, axis=1)))
+        per_node = np.stack(per_node, axis=1) + log_prior + np.log(weights)
+        peak = per_node.max(axis=1, keepdims=True)
+        return float(np.sum(peak[:, 0] + np.log(np.sum(np.exp(per_node - peak), axis=1))))
+
+    step = 0.05
+    centre, above, below = (log_likelihood(fit.noise_scale * np.exp(shift)) for shift in (0.0, step, -step))
+    assert above < centre and below < centre
+    # Newton estimate of the distance, in log tau, to the maximum over tau at this (B, s2).
+    distance = 0.5 * step * (above - below) / (2.0 * centre - above - below)
+    assert abs(distance) < 5e-3
+
+
 def test_fit_latent_covariance_noise_scale_does_not_depend_on_the_scale_of_the_components():
     """Components 1e4 times smaller than the mean, as volumes are: the Gram matrix of the statistic
     has a condition number near 1e9, and the estimate must be that of the well-scaled problem."""

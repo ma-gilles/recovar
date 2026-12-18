@@ -245,10 +245,29 @@ $N(s;\Gamma\theta,\tau\Gamma) \propto \tau^{-d/2}\exp\!\big(-\tfrac{1}{2\tau}s^T
 \exp\!\big(\tfrac1\tau(s^T\theta - \tfrac12\theta^T\Gamma\theta)\big)$ with $d = q + 1$ ($q$ without a
 contrast): for a fixed $\tau$ this is the likelihood above with every statistic divided
 by $\tau$ and the image norm $|y_i|^2$ replaced by that of its projection,
-$s_i^T\Gamma_i^{-1}s_i$, so the same EM fits $(B, s^2)$. $\tau$ is found by a bounded
-one-dimensional search over $\log\tau \ge 0$, each value with its own fit
-(`_fit_latent_covariance`); $\tau = 1$ is evaluated itself, so the result is exactly the
-fit without a scale when the likelihood asks for no more. The likelihood of the whole image is not used for $\tau$: it
+$s_i^T\Gamma_i^{-1}s_i$, so the same EM fits $(B, s^2)$. $\tau$ has an EM step of its own:
+given $\theta$ the statistic is Gaussian with covariance $\tau\Gamma_i$, so the expected
+complete-data log-likelihood depends on $\tau$ through
+$-\tfrac{nd}{2}\log\tau - \tfrac{1}{2\tau}\sum_i R_i$ and
+
+$$
+\tau \leftarrow \max\Big(1,\ \frac{1}{nd}\sum_i R_i\Big), \qquad
+R_i = E\big[(s_i - \Gamma_i\theta)^T\Gamma_i^{-1}(s_i - \Gamma_i\theta)\,\big|\,s_i\big]
+= s_i^T\Gamma_i^{-1}s_i - 2\big(t_i E[c] + g_i^T E[cz]\big) + \nu_i E[c^2] + 2h_i^T E[c^2 z]
++ \mathrm{tr}\big(H_i E[c^2 z z^T]\big),
+$$
+
+with the posterior moments of the E-step ($R_i = (g_i-h_i)^T H_i^{-1}(g_i-h_i) - 2(g_i-h_i)^T E[z] +
+\mathrm{tr}(H_i E[zz^T])$ without a contrast). That function of $\tau$ has one maximum, so
+the step constrained to $\tau \ge 1$ clips. $(B, s^2, \tau)$ are updated together and the
+map of $(B, \log\tau)$ is accelerated by squared extrapolation (`_fit_latent_covariance`).
+The fit without a scale is run first: if the step of $\tau$ at its fixed point stays at 1,
+that fit is the constrained maximum and is returned unchanged, so the result is exactly the
+fit without a scale when the likelihood asks for no more; otherwise the EM continues from it
+with $\tau$ free. (Until December 2026 $\tau$ was found by a bounded one-dimensional search
+with a full fit of $B$ per value: the same likelihood at four or more times the EM steps
+(1048 against 259 on simulated statistics, 2,600 to 3,700 on 100,000 images with 30
+components), and $\log\tau$ resolved to 0.05 only.) The likelihood of the whole image is not used for $\tau$: it
 would measure the noise level over all pixels, almost all of which are outside the span
 and unaffected. The posteriors are then computed with the noise variance of every image
 multiplied by $\hat\tau$ (`_latent_posteriors`), which is the posterior of $(c, z)$ under

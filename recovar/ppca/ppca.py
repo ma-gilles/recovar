@@ -1837,7 +1837,30 @@ def _gaussian_latent_moments(rotated_H, rotated):
     mean = jnp.einsum("nij,nj->ni", covariance, rotated)
     second_moment = jnp.mean(covariance, axis=0) + jnp.einsum("ni,nj->ij", mean, mean) / rotated.shape[0]
     log_likelihood = 0.5 * (jnp.sum(rotated * mean) - jnp.sum(jnp.linalg.slogdet(precision)[1]))
-    return second_moment, log_likelihood
+    # sum_i E[z^T H_i z - 2 l_i^T z | y_i]: the part of the expected residual that depends on z.
+    residual = (
+        jnp.sum(rotated_H * covariance)
+        + jnp.einsum("ni,nij,nj->", mean, rotated_H, mean)
+        - 2.0 * jnp.sum(rotated * mean)
+    )
+    return second_moment, log_likelihood, residual
+
+
+@jax.jit
+def _contrast_expected_residual(
+    H, g, h, t, nu, y_norm_sq, mean_c, second_moment_c, mean_cz, mean_c2z, second_moment_czz
+):
+    """``sum_i E[(s_i - Gamma_i theta)^T Gamma_i^-1 (s_i - Gamma_i theta) | y_i]``, ``theta = (c, c z)``.
+
+    ``s_i = (t, g)`` and ``Gamma_i = [[nu, h^T], [h, H]]``; ``y_norm_sq`` is ``s_i^T Gamma_i^-1 s_i``.
+    """
+    return (
+        jnp.sum(y_norm_sq)
+        - 2.0 * (jnp.sum(t * mean_c) + jnp.sum(g * mean_cz))
+        + jnp.sum(nu * second_moment_c)
+        + 2.0 * jnp.sum(h * mean_c2z)
+        + jnp.sum(H * second_moment_czz)
+    )
 
 
 def _fit_latent_covariance(
@@ -1876,19 +1899,23 @@ def _fit_latent_covariance(
     out (heterogeneity outside their span, interpolation error) adds to the noise of ``s``, and a
     fit that does not know it puts it in ``B``. With this option the noise of the statistic is
     ``tau Gamma`` and the scalar ``tau >= 1`` is estimated with ``B`` by maximum likelihood of the
-    statistic: a bounded one-dimensional search over ``log tau``, each value with its own fit of
-    ``B`` (docs/math/ppca_crossfit.md). ``tau`` is variance added to the image noise, so it is not
+    statistic, in the same EM: the step of ``tau`` is the mean over images and coordinates of the
+    expected residual ``E[(s - Gamma theta)^T Gamma^-1 (s - Gamma theta) | y]``, not below 1
+    (docs/math/ppca_crossfit.md). ``tau`` is variance added to the image noise, so it is not
     allowed below 1: with a contrast prior and coordinates far from Gaussian the unconstrained
-    maximum can be (0.69 on a set of 100 unrelated molecules whose true value is 2.2). Not available with a profiled contrast, which has no
-    marginal likelihood. ``log_likelihood`` is then that of the statistic, and ``n_iterations``
-    counts the EM steps of all the fits.
+    maximum can be (0.69 on a set of 100 unrelated molecules whose true value is 2.2). The fit
+    without a scale is run first; if the step of ``tau`` at its fixed point stays at 1, that fit is
+    the constrained maximum and is returned unchanged, otherwise the EM continues from it with
+    ``tau`` free. Not available with a profiled contrast, which has no marginal likelihood.
+    ``log_likelihood`` is then that of the statistic, and ``n_iterations`` counts the EM steps of
+    both stages.
 
-    The EM map is accelerated by squared extrapolation (SQUAREM; Varadhan and Roland 2008): two EM
-    steps define an extrapolated point, which is kept only if it is a valid covariance whose
+    The EM map of ``(B, log tau)`` is accelerated by squared extrapolation (SQUAREM; Varadhan and
+    Roland 2008): two EM steps define an extrapolated point, which is kept only if it is a valid covariance whose
     likelihood is not below that of the first of the two steps. The likelihood therefore never
     decreases and the fixed points are those of EM. A profiled contrast has no marginal likelihood
     to check, so that mode takes plain EM steps. ``n_iterations`` counts EM steps; the fit stops
-    when one EM step changes ``B`` by less than ``rtol`` (relative Frobenius norm).
+    when one EM step changes ``B`` (relative Frobenius norm) and ``log tau`` by less than ``rtol``.
 
     Returns a :class:`LatentCovarianceFit`.
     """
@@ -1943,37 +1970,46 @@ def _fit_latent_covariance(
     if learn_contrast_prior:
         contrast_mean = 1.0
 
-    def em_step(B, s2, noise_scale=1.0):
-        """One EM step from ``(B, s2)``: the updated pair and the log-likelihood at ``(B, s2)``.
+    def em_step(B, s2, noise_scale=1.0, update_noise_scale=False):
+        """One EM step from ``(B, s2, noise_scale)``: the updated triple and the log-likelihood there.
 
-        The log-likelihood leaves out terms that do not depend on ``(B, s2)``. ``noise_scale``
-        divides every statistic.
+        ``noise_scale`` divides every statistic and moves only with ``update_noise_scale``.
+        Without ``learn_noise_scale`` the log-likelihood leaves out terms that do not depend on
+        ``(B, s2)``; with it the log-likelihood is that of the statistic, up to a constant.
         """
         # Coordinates z = L z' in which the prior of z' is the identity.
         L = np.linalg.cholesky(B)
         s2_new = s2
+        residual = None
         # L^T H L of every image as two products over all images at once (a product per image is
         # several times slower); the sums over images are taken on the device.
         H_L = (H.reshape(-1, q) @ L).reshape(n_images, q, q)
         rotated_H = (H_L.transpose(0, 2, 1).reshape(-1, q) @ L).reshape(n_images, q, q).transpose(0, 2, 1)
         rotated_H = jnp.asarray(rotated_H / noise_scale, dtype=jnp.float64)
         if not with_contrast:
-            second_moment, log_likelihood = _gaussian_latent_moments(
+            second_moment, log_likelihood, residual = _gaussian_latent_moments(
                 rotated_H, jnp.asarray(linear @ L / noise_scale, dtype=jnp.float64)
             )
             second_moment, log_likelihood = np.asarray(second_moment, dtype=np.float64), float(log_likelihood)
+            if learn_noise_scale:
+                residual = float(residual) + linear_norm / noise_scale
+                # Relative to tau = 1, where the fit then follows that without a scale exactly.
+                log_likelihood -= 0.5 * linear_norm * (1.0 / noise_scale - 1.0)
         else:
+            rotated_g = jnp.asarray(g @ L / noise_scale, dtype=jnp.float64)
+            rotated_h = jnp.asarray(h @ L / noise_scale, dtype=jnp.float64)
+            scaled = {name: jnp.asarray(value / noise_scale, dtype=jnp.float64) for name, value in scalars.items()}
             result = contrast_posterior.solve_latent_posterior(
                 H=rotated_H,
-                g=jnp.asarray(g @ L / noise_scale, dtype=jnp.float64),
-                h=jnp.asarray(h @ L / noise_scale, dtype=jnp.float64),
+                g=rotated_g,
+                h=rotated_h,
                 lambdas=jnp.ones(q, dtype=jnp.float64),
                 contrast_mode=contrast_mode,
                 contrast_nodes=nodes,
                 contrast_weights=weights,
                 contrast_mean=contrast_mean,
                 contrast_variance=s2,
-                **{name: jnp.asarray(value / noise_scale, dtype=jnp.float64) for name, value in scalars.items()},
+                **scaled,
             )
             second_moment = np.asarray(jnp.mean(result.second_moment_z, axis=0), dtype=np.float64)
             log_likelihood = None
@@ -1986,10 +2022,35 @@ def _fit_latent_covariance(
                 mean_c = float(jnp.mean(result.mean_c))
                 second_c = float(jnp.mean(result.second_moment_c))
                 s2_new = max(second_c - 2.0 * mean_c + 1.0, 1e-4)
+            if update_noise_scale:
+                residual = float(
+                    _contrast_expected_residual(
+                        rotated_H,
+                        rotated_g,
+                        rotated_h,
+                        scaled["t"],
+                        scaled["nu"],
+                        scaled["y_norm_sq"],
+                        result.mean_c,
+                        result.second_moment_c,
+                        result.mean_cz,
+                        result.mean_c2z,
+                        result.second_moment_czz,
+                    )
+                )
+        noise_scale_new = noise_scale
+        if learn_noise_scale:
+            log_likelihood -= 0.5 * n_images * statistic_size * np.log(noise_scale)
+        if update_noise_scale:
+            # The noise of the statistic is tau Gamma, so the EM step of tau is the mean expected
+            # residual per coordinate of the statistic (``residual`` is in units of the current
+            # tau). tau >= 1: the scale stands for variance added to the image noise, and the
+            # expected log-likelihood has one maximum in tau, so the constrained step clips.
+            noise_scale_new = max(noise_scale * residual / (n_images * statistic_size), 1.0)
         B_new = L @ second_moment @ L.T
         if same_block is not None:
             B_new = np.where(same_block, B_new, 0.0)
-        return 0.5 * (B_new + B_new.T), s2_new, log_likelihood
+        return 0.5 * (B_new + B_new.T), s2_new, noise_scale_new, log_likelihood
 
     def is_covariance(B):
         if not np.all(np.isfinite(B)):
@@ -2002,70 +2063,63 @@ def _fit_latent_covariance(
 
     accelerate = contrast_mode != "profile"
 
-    def fit_covariance(B, s2, noise_scale=1.0):
-        """``(B, s2, log-likelihood at an earlier iterate, number of EM steps)`` at a fixed noise scale."""
+    def fit_covariance(B, s2, noise_scale, update_noise_scale):
+        """EM from ``(B, s2, noise_scale)`` to a fixed point; the scale moves only with ``update_noise_scale``.
+
+        Returns ``(B, s2, noise_scale, log-likelihood at an earlier iterate, number of EM steps)``.
+        """
         log_likelihood = None
         n_iterations = 0
         while n_iterations < max_iters:
-            B1, s2_1, log_likelihood = em_step(B, s2, noise_scale)
+            B1, s2_1, tau_1, log_likelihood = em_step(B, s2, noise_scale, update_noise_scale)
             n_iterations += 1
-            change = np.linalg.norm(B1 - B) / np.linalg.norm(B)
+            log_first = np.log(tau_1 / noise_scale)
+            change = max(np.linalg.norm(B1 - B) / np.linalg.norm(B), abs(log_first))
             if change < rtol or n_iterations >= max_iters:
-                B, s2 = B1, s2_1
+                B, s2, noise_scale = B1, s2_1, tau_1
                 break
-            B2, s2_2, log_likelihood_1 = em_step(B1, s2_1, noise_scale)
+            B2, s2_2, tau_2, log_likelihood_1 = em_step(B1, s2_1, tau_1, update_noise_scale)
             n_iterations += 1
             log_likelihood = log_likelihood_1
-            # Squared extrapolation of the EM map through (B, B1, B2). The contrast variance is not
-            # extrapolated: it keeps its value after the two EM steps.
+            # Squared extrapolation of the EM map through three iterates of (B, log tau). The
+            # contrast variance is not extrapolated: it keeps its value after the two EM steps.
             first = B1 - B
             second = B2 - 2.0 * B1 + B
+            log_second = np.log(tau_2 / tau_1) - log_first
+            # B and log tau have unrelated scales: a change of log tau counts as a relative change of B.
+            unit = np.linalg.norm(B)
+            norm_first = np.hypot(np.linalg.norm(first), unit * log_first)
+            norm_second = np.hypot(np.linalg.norm(second), unit * log_second)
             accepted = False
-            if accelerate and np.linalg.norm(second) > 0.0 and n_iterations < max_iters:
-                step = max(np.linalg.norm(first) / np.linalg.norm(second), 1.0)
+            if accelerate and norm_second > 0.0 and n_iterations < max_iters:
+                step = max(norm_first / norm_second, 1.0)
                 B_try = B + 2.0 * step * first + step**2 * second
+                log_tau_try = np.log(noise_scale) + 2.0 * step * log_first + step**2 * log_second
+                tau_try = float(np.exp(max(log_tau_try, 0.0))) if update_noise_scale else noise_scale
                 if is_covariance(B_try):
-                    B3, s2_3, log_likelihood_try = em_step(B_try, s2_2, noise_scale)
+                    B3, s2_3, tau_3, log_likelihood_try = em_step(B_try, s2_2, tau_try, update_noise_scale)
                     n_iterations += 1
                     if log_likelihood_try >= log_likelihood_1:
-                        B, s2, log_likelihood, accepted = B3, s2_3, log_likelihood_try, True
+                        B, s2, noise_scale, log_likelihood, accepted = B3, s2_3, tau_3, log_likelihood_try, True
             if not accepted:
-                B, s2 = B2, s2_2
-        return B, s2, log_likelihood, n_iterations
+                B, s2, noise_scale = B2, s2_2, tau_2
+        return B, s2, noise_scale, log_likelihood, n_iterations
 
-    B_start = np.array(B_init, dtype=np.float64)
-    B_start = 0.5 * (B_start + B_start.T) + 1e-12 * np.trace(B_start) / q * np.eye(q)
-    s2_start = float(contrast_variance)
-    noise_scale = 1.0
-    if not learn_noise_scale:
-        B, s2, log_likelihood, n_iterations = fit_covariance(B_start, s2_start)
-    else:
-        from scipy import optimize
-
-        fits = []
-
-        def negative_log_likelihood(log_noise_scale):
-            # Likelihood of the statistic at this noise scale, maximised over (B, s2).
-            tau = float(np.exp(log_noise_scale))
-            B_tau, s2_tau, _, n_steps = fit_covariance(B_start, s2_start, tau)
-            value = em_step(B_tau, s2_tau, tau)[2] - 0.5 * n_images * statistic_size * np.log(tau)
-            if not with_contrast:
-                value -= 0.5 * linear_norm / tau
-            fits.append((value, tau, B_tau, s2_tau, n_steps + 1))
-            return -value
-
-        # tau >= 1: the scale stands for variance added to the image noise. tau = 1 is evaluated
-        # itself, so a likelihood that does not ask for more returns the fit without a scale.
-        # The likelihood is flat near its maximum, so log(tau) to 0.05 is more than the data resolve.
-        negative_log_likelihood(0.0)
-        optimize.minimize_scalar(
-            negative_log_likelihood,
-            bounds=(0.0, np.log(1024.0)),
-            method="bounded",
-            options={"xatol": 0.05},
-        )
-        n_iterations = sum(fit[4] for fit in fits)
-        log_likelihood, noise_scale, B, s2, _ = max(fits, key=lambda fit: fit[0])
+    B = np.array(B_init, dtype=np.float64)
+    B = 0.5 * (B + B.T) + 1e-12 * np.trace(B) / q * np.eye(q)
+    # The fit without a scale first: where its EM step of tau stays at the bound, it is the
+    # constrained maximum and is returned as it is.
+    B, s2, noise_scale, log_likelihood, n_iterations = fit_covariance(B, float(contrast_variance), 1.0, False)
+    if learn_noise_scale:
+        _, _, tau_next, log_likelihood = em_step(B, s2, noise_scale, True)
+        n_iterations += 1
+        if tau_next > 1.0:
+            B, s2, noise_scale, _, n_steps = fit_covariance(B, s2, noise_scale, True)
+            # The likelihood of the statistic at the returned fit.
+            log_likelihood = em_step(B, s2, noise_scale, True)[3]
+            n_iterations += n_steps + 1
+        if not with_contrast:
+            log_likelihood -= 0.5 * linear_norm
     return LatentCovarianceFit(
         B=B,
         n_iterations=n_iterations,
