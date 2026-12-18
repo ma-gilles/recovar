@@ -1090,6 +1090,7 @@ def test_em_per_component_prior_is_learned_from_each_m_step_and_the_half_set_fit
         ({"pc_prior_fixed": np.ones((64, 2), dtype=np.float32)}, "given with it only"),
         ({"pc_prior_update": "mackay"}, "needs pc_prior='ml'"),
         ({"pc_prior": "ml", "loading_uncertainty": True, "pc_prior_update": "newton"}, "must be 'em' or 'mackay'"),
+        ({"pc_prior": "ml", "loading_uncertainty": True, "pc_prior_start": -1}, "must not be negative"),
     ],
 )
 def test_em_refuses_the_per_component_prior_without_its_requirements(monkeypatch, overrides, message):

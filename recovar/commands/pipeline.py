@@ -560,6 +560,16 @@ def add_args(parser: argparse.ArgumentParser):
         ),
     )
     adv.add_argument(
+        "--ppca-pc-prior-start",
+        dest="ppca_pc_prior_start",
+        type=int,
+        default=4,
+        help=(
+            "First EM iteration (0-based) whose M-step updates the per-component prior of --ppca-pc-prior ml; "
+            "the iterations before it use the shared prior. Default 4."
+        ),
+    )
+    adv.add_argument(
         "--ppca-pc-prior-update",
         dest="ppca_pc_prior_update",
         choices=("em", "mackay"),
@@ -1541,6 +1551,7 @@ def _run_ppca_refinement(
             update_noise=ppca_update_noise,
             loading_uncertainty=bool(getattr(args, "ppca_loading_uncertainty", False)),
             pc_prior=str(getattr(args, "ppca_pc_prior", "shared")),
+            pc_prior_start=int(getattr(args, "ppca_pc_prior_start", 4)),
             pc_prior_update=str(getattr(args, "ppca_pc_prior_update", "em")),
             crossfit_images=(
                 _select_ppca_crossfit_images(fit_dataset, n_crossfit_covariance_images) if crossfit else None
@@ -2291,6 +2302,7 @@ def standard_recovar_pipeline(args):
                 "ppca_effective_zdim": int(getattr(args, "ppca_effective_zdim", 0)),
                 "ppca_crossfit": ppca_result["crossfit"],
                 "ppca_pc_prior": str(getattr(args, "ppca_pc_prior", "shared")),
+                "ppca_pc_prior_start": int(getattr(args, "ppca_pc_prior_start", 4)),
                 "ppca_pc_prior_update": str(getattr(args, "ppca_pc_prior_update", "em")),
                 "embedding_source": ppca_result["embedding_source"],
             }

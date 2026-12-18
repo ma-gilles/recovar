@@ -318,6 +318,7 @@ def test_pipeline_defaults_to_ppca_with_the_validated_options():
     assert args.ppca_pc_prior == "ml"
     assert args.ignore_zero_frequency is True
     assert args.ppca_em_iters == 40
+    assert args.ppca_pc_prior_start == 4
     # Resolving twice changes nothing.
     assert vars(pipeline_cmd.resolve_estimator_defaults(args)) == vars(_resolved())
 
@@ -1100,6 +1101,7 @@ def _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, **arguments):
         seen["crossfit_images"] = kwargs["crossfit_images"]
         seen["crossfit_folds"] = kwargs["crossfit_folds"]
         seen["crossfit_noise_scale"] = kwargs["crossfit_noise_scale"]
+        seen["pc_prior_start"] = kwargs["pc_prior_start"]
         coords = np.stack([order, -order], axis=1).astype(np.float32)
         posterior_info = {"mean_c": 1.0 + 0.01 * order.astype(np.float32)}
         if kwargs["crossfit_images"] is not None:
@@ -1193,6 +1195,13 @@ def test_run_ppca_refinement_passes_the_number_of_crossfit_folds(monkeypatch):
         _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit_folds=5)
     with pytest.raises(ValueError, match="at least 2"):
         _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit=True, ppca_crossfit_folds=1)
+
+
+def test_run_ppca_refinement_passes_the_per_component_prior_start(monkeypatch):
+    _, seen, _, _ = _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit=True)
+    assert seen["pc_prior_start"] == 4
+    _, seen, _, _ = _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit=True, ppca_pc_prior_start=20)
+    assert seen["pc_prior_start"] == 20
 
 
 def test_run_ppca_refinement_passes_the_crossfit_noise_scale_option(monkeypatch):

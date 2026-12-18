@@ -2322,6 +2322,8 @@ def EM(
         raise ValueError(f"pc_prior must be 'shared', 'ml' or 'fixed', not {pc_prior!r}")
     if (pc_prior == "fixed") != (pc_prior_fixed is not None):
         raise ValueError("pc_prior_fixed is the prior of pc_prior='fixed' and is given with it only")
+    if pc_prior_start < 0:
+        raise ValueError(f"pc_prior_start must not be negative, got {pc_prior_start}")
     if pc_prior_update not in ("em", "mackay"):
         raise ValueError(f"pc_prior_update must be 'em' or 'mackay', not {pc_prior_update!r}")
     if pc_prior_update != "em" and pc_prior != "ml":
