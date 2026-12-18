@@ -1110,6 +1110,20 @@ def _resolve_ppca_zdim(args):
     return basis_size
 
 
+def _split_shell_prior_within_masks(W_prior, pcs_per_mask):
+    """Starting prior variance of the loadings when the components are confined to several masks.
+
+    The shell prior divides the shell variance evenly over all fitted components. Masks are disjoint
+    regions, so the components of one mask share that variance among themselves only: a focus component
+    starts with the prior of a fit of the focus mask alone, however many complement components are
+    fitted beside it. ``W_prior``: (volume, sum(pcs_per_mask)), components grouped by mask.
+    """
+    if len(pcs_per_mask) == 1:
+        return W_prior
+    components_in_own_mask = np.repeat(pcs_per_mask, pcs_per_mask)
+    return W_prior * (W_prior.shape[1] / components_in_own_mask)[None, :].astype(W_prior.dtype)
+
+
 def _resolve_ppca_pcs_per_mask(args, n_masks, latent_size, default_rest):
     """Return the number of PPCA components confined to each mask, complement first.
 
@@ -1527,7 +1541,7 @@ def _run_ppca_refinement(
             fit_dataset,
             fit_mean,
             W_init,
-            prior_info["W_prior"],
+            _split_shell_prior_within_masks(prior_info["W_prior"], pcs_per_mask),
             EM_iter=em_iter,
             disc_type_mean="cubic",
             disc_type="linear_interp",

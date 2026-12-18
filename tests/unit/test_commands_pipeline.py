@@ -670,6 +670,7 @@ def test_run_ppca_refinement_fits_complement_components(monkeypatch):
 
     def _fake_em(dataset, mean_estimate, W_init, W_prior, **kwargs):
         calls["em_kwargs"] = kwargs
+        calls["W_prior"] = np.asarray(W_prior)
         q = W_init.shape[1]
         return (
             np.ones((8, q), dtype=np.complex128),
@@ -704,6 +705,9 @@ def test_run_ppca_refinement_fits_complement_components(monkeypatch):
     )
 
     assert calls["prior_npc"] == 5
+    # The shell variance is shared within a mask: 1/3 per complement component, 1/2 per focus component,
+    # as in a fit of the focus mask alone (the estimate above is 1/5 of the shell variance per component).
+    np.testing.assert_allclose(calls["W_prior"], np.ones((8, 1)) * np.array([5 / 3, 5 / 3, 5 / 3, 5 / 2, 5 / 2]), rtol=1e-6)
     np.testing.assert_array_equal(calls["em_kwargs"]["pc_mask_assignment"], [0, 0, 0, 1, 1])
     assert calls["em_kwargs"]["masks"].shape == (2, *shape)
     embedded_u, embedded_s, embedding_mask, rest = calls["embed"]
