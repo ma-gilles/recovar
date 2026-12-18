@@ -108,6 +108,7 @@ by EM, unless `--no-use-ppca` selects the covariance estimator of earlier releas
 | `--ppca-crossfit-noise-scale` | on | One noise scale of the latent coordinates, for the variance the components leave out |
 | `--ppca-loading-uncertainty` | on | Variational E-step: the coordinates and contrast account for the uncertainty of the components ([math](../math/ppca_loading_uncertainty.md)) |
 | `--ppca-pc-prior` | `ml` | One prior variance per component and Fourier shell, fitted by type-II maximum likelihood: weak components are shrunk, unsupported ones switched off |
+| `--ppca-fit-contrast` | `mean` | With `--correct-contrast`: while the components are fitted, the contrast scales the mean only and the coordinates carry the amplitude of the deviation, which keeps the contrast unbiased when many components are fitted or the images are noisy ([math](../math/contrast_in_ppca_em.md)). The coordinates and contrasts written out use the full model, contrast times mean plus deviation |
 | `--ignore-zero-frequency` | on | The zero frequency of the images (their mean) is not fitted |
 | `--ppca-em-iters` | 40 | EM iterations |
 | `--ppca-zdim` | 10 | Components fitted; the embeddings of the smaller `--zdim` values are the leading marginals of this fit |

@@ -573,12 +573,13 @@ def add_args(parser: argparse.ArgumentParser):
         "--ppca-fit-contrast",
         dest="ppca_fit_contrast",
         choices=("particle", "mean"),
-        default="particle",
+        default=None,
         help=(
             "PPCA fit of the components with contrast correction: 'particle' scales the whole particle by its "
             "contrast, y = c A (mu + W z); 'mean' scales the mean only, y = c A mu + A W z, and lets the latent "
             "carry the amplitude of the deviation. The embedding uses y = c A (mu + W z) in both cases. "
-            "Default particle."
+            "Default mean with --ppca-loading-uncertainty, whose E-step pulls the contrast of 'particle' "
+            "below one while components are undetermined (many components, noisy images); particle otherwise."
         ),
     )
     adv.add_argument(
@@ -1643,7 +1644,7 @@ def _run_ppca_refinement(
             pc_prior=str(getattr(args, "ppca_pc_prior", "shared")),
             pc_prior_start=int(getattr(args, "ppca_pc_prior_start", 4)),
             tilt_latent=str(getattr(args, "ppca_tilt_latent", "image")),
-            contrast_scales=str(getattr(args, "ppca_fit_contrast", "particle")),
+            contrast_scales=str(getattr(args, "ppca_fit_contrast", None) or "particle"),
             pc_prior_update=str(getattr(args, "ppca_pc_prior_update", "em")),
             crossfit_images=(
                 _select_ppca_crossfit_images(fit_dataset, n_crossfit_covariance_images) if crossfit else None
@@ -1846,8 +1847,8 @@ def resolve_estimator_defaults(args):
     """Fill in the options whose default depends on the estimator; an option given explicitly is kept.
 
     PPCA (``--use-ppca``, the default) runs with the variational E-step, the cross-fitted latent
-    model with its noise scale, one prior variance per component and shell, and the zero frequency
-    ignored: the configuration validated against the covariance estimator on synthetic and real data
+    model with its noise scale, one prior variance per component and shell, the contrast on the
+    mean only in the fit of the components, and the zero frequency ignored: the configuration validated against the covariance estimator on synthetic and real data
     (docs/guide/pipeline.md). The covariance estimator (``--no-use-ppca``) keeps the zero frequency and
     has no PPCA options. PPCA multiplies the model images by the CTF once, so it does not describe
     images whose CTF is premultiplied (the covariance estimator does): with ``--premultiplied-ctf``
@@ -1871,6 +1872,7 @@ def resolve_estimator_defaults(args):
         ("ppca_crossfit", lambda: ppca),
         ("ppca_crossfit_noise_scale", lambda: bool(args.ppca_crossfit)),
         ("ppca_pc_prior", lambda: "ml" if args.ppca_loading_uncertainty else "shared"),
+        ("ppca_fit_contrast", lambda: "mean" if args.ppca_loading_uncertainty else "particle"),
     )
     for name, default in defaults:
         if getattr(args, name, None) is None:
@@ -2407,7 +2409,7 @@ def standard_recovar_pipeline(args):
                 "ppca_pc_prior": str(getattr(args, "ppca_pc_prior", "shared")),
                 "ppca_pc_prior_start": int(getattr(args, "ppca_pc_prior_start", 4)),
                 "ppca_tilt_latent": str(getattr(args, "ppca_tilt_latent", "image")),
-                "ppca_fit_contrast": str(getattr(args, "ppca_fit_contrast", "particle")),
+                "ppca_fit_contrast": str(getattr(args, "ppca_fit_contrast", None) or "particle"),
                 "ppca_pc_prior_update": str(getattr(args, "ppca_pc_prior_update", "em")),
                 "embedding_source": ppca_result["embedding_source"],
             }

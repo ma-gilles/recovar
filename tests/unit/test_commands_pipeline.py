@@ -316,6 +316,7 @@ def test_pipeline_defaults_to_ppca_with_the_validated_options():
     assert args.ppca_crossfit is True
     assert args.ppca_crossfit_noise_scale is True
     assert args.ppca_pc_prior == "ml"
+    assert args.ppca_fit_contrast == "mean"
     assert args.ignore_zero_frequency is True
     assert args.ppca_em_iters == 40
     assert args.ppca_pc_prior_start == 4
@@ -343,6 +344,7 @@ def test_no_use_ppca_keeps_the_covariance_defaults():
     assert args.ppca_crossfit is False
     assert args.ppca_crossfit_noise_scale is False
     assert args.ppca_pc_prior == "shared"
+    assert args.ppca_fit_contrast == "particle"
     assert _resolved("--no-use-ppca", "--ignore-zero-frequency").ignore_zero_frequency is True
 
 
@@ -353,6 +355,8 @@ def test_no_use_ppca_keeps_the_covariance_defaults():
         (["--no-ppca-crossfit"], "ppca_crossfit_noise_scale", False),
         (["--no-ppca-crossfit-noise-scale"], "ppca_crossfit_noise_scale", False),
         (["--no-ppca-loading-uncertainty"], "ppca_pc_prior", "shared"),
+        (["--no-ppca-loading-uncertainty"], "ppca_fit_contrast", "particle"),
+        (["--ppca-fit-contrast", "particle"], "ppca_fit_contrast", "particle"),
         (["--ppca-pc-prior", "shared"], "ppca_pc_prior", "shared"),
         (["--ppca-em-iters", "20"], "ppca_em_iters", 20),
     ],
@@ -677,6 +681,7 @@ def test_run_ppca_refinement_fits_complement_components(monkeypatch):
         ppca_downsample_resolution="off",
         tilt_series=False,
         use_reg_mean_in_contrast=False,
+        ppca_fit_contrast="mean",
     )
     complement = np.zeros(shape, dtype=np.float32)
     complement[0] = 1.0
@@ -732,6 +737,7 @@ def test_run_ppca_refinement_fits_complement_components(monkeypatch):
     )
     np.testing.assert_array_equal(calls["em_kwargs"]["pc_mask_assignment"], [0, 0, 0, 1, 1])
     assert calls["em_kwargs"]["masks"].shape == (2, *shape)
+    assert calls["em_kwargs"]["contrast_scales"] == "mean"
     embedded_u, embedded_s, embedding_mask, rest = calls["embed"]
     np.testing.assert_allclose(embedded_u, np.ones((8, 5)))
     np.testing.assert_allclose(embedded_s, np.arange(1, 6))
