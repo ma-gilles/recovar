@@ -367,6 +367,12 @@ $A\hat\mu$ whatever the accuracy of $\hat c$, so a compressed contrast does not 
 into the components, and a regularized mean would leave the part of the true mean that the
 filter removes, $(1 - f)\mu$, in every residual.
 
+Giving the E-steps of the fits the regularized mean of the other half-set as well (for $h$, $t$ and $\nu$, with the M-step
+still subtracting the estimate from every image) was tried: no change with the contrast on
+the mean only (embedding score 0.788 against 0.785 on tilt-series IgG at noise level 30,
+0.633 against 0.634 on single-particle IgG at noise level 10), and a collapse with the
+contrast on the whole particle (0.000 against 0.830 on the tilt-series set).
+
 Measured on synthetic sets with a true contrast of standard deviation 0.3, least-squares
 contrast $t/\nu$ without components against the simulated contrast (slope, intercept;
 `report/et_contrast/contrast_raw_means_20031421.out` of the 2026-12 campaign):

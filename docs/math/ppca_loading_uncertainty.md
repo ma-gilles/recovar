@@ -117,6 +117,47 @@ which replaces the step `W *= mean(E[c])` of the default path. The prior mean is
 fixed at one: a common factor of all contrasts is not identifiable from the mean
 volume's scale.
 
+## Contrast bias from loadings the data do not determine
+
+With the model $y = c\,A(\mu + Wz) + \varepsilon$ the contrast multiplies the latent
+precision: the posterior of $z$ given $c$ has precision $I + c^2(H + D)$, with $D$ the added
+term of the variational E-step. Integrating $z$ out leaves the factor
+$\det\!\big(I + c^2(H + D)\big)^{-1/2}$ in the posterior of $c$. For a component the data
+determine, $D$ is small and the factor comes with the fit of the image along that
+component. For a component whose loadings are still at their prior, $D$ is large and
+nothing balances it: where $c^2 D \gg 1$ each such component multiplies the posterior of
+$c$ by $1/c$. The contrast is pulled below one, by more the more undetermined components
+there are and the less the image says about its contrast ($\nu = |A\mu|^2$ small). It is an
+artefact of the factorised posterior: the bound charges the latent for the uncertainty of
+the loadings and has no term that gives it back.
+
+Measured mean $E[c]$ of the fit: on single-particle sets at noise level 10 (ten components)
+0.76 to 0.88 at the third iteration and 0.96 to 0.98 at the last, so the fit recovers once
+the loadings are determined. On synthetic tilt series at noise level 30 with a focus and a
+complement mask (30 components, one latent and one contrast per tilt image) it stayed at
+0.29 to 0.35; the fit then leaves most of the mean in every residual, the components fit
+the mean, and no heterogeneity is found (every score zero). Ten components on the same data
+reach 0.77 and work.
+
+Two options of the fit remove or reduce it. Both leave the cross-fitted latent model and
+the embedding unchanged ($y = c\,A(\mu + Wz)$, one contrast per particle).
+
+- `--ppca-fit-contrast mean` (`contrast_scales` of `EM`), the pipeline default with the
+  variational E-step: in the fit the contrast multiplies the mean only,
+  $y = c\,A\mu + AWz$. The posterior of $(c, z)$ is jointly Gaussian
+  (`_mean_contrast_posterior`), the evidence of the latent does not depend on $c$, and
+  there is no bias; the latent then carries the amplitude of the deviation. Results:
+  `contrast_in_ppca_em.md`, "Contrast on the mean only".
+- `--ppca-tilt-latent particle` (`tilt_latent` of `EM`): the tilt images of a particle
+  share one latent and one contrast in the E-step, the model of the data. The statistics
+  add up over the particle (`group_ids` of `E_M_step_batch_half`), so the contrast is read
+  from all its tilt images at once: mean $E[c]$ 0.90 to 0.92 on the two masked sets above,
+  1.00 with ten components. It reduces the bias without removing it and embeds worse than
+  the first option (`contrast_in_ppca_em.md`, "Tilt series"); not the default.
+
+`test_undetermined_loadings_bias_the_particle_contrast_low_but_not_the_mean_contrast`
+(`tests/unit/test_ppca.py`) reproduces the bias and its absence on a toy problem.
+
 ## What to check
 
 `iteration_data[k]["trace_Cz"]` is the trace of $\frac1N\sum_i E[z_i z_i^T\mid y_i]$.

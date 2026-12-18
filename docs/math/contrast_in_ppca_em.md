@@ -108,6 +108,53 @@ When $c = 1$: $E[cz] = E[z]$, $E[c^2z] = E[z]$, $E[c^2zz^T] = E[zz^T]$,
 and the two RHS terms combine to $\text{backproject}(\mathrm{CTF} \cdot (\tilde y - \tilde P\mu) \cdot E[z]^*)$
 — identical to the original code.
 
+## Contrast on the mean only (fit of the loadings)
+
+`contrast_scales="mean"` of `EM` (`--ppca-fit-contrast mean`) fits the loadings under
+
+$$
+\tilde y_n = c_n \tilde P_n \mu + \tilde P_n W z_n + \tilde\varepsilon_n ,
+$$
+
+in which the latent carries the amplitude of the deviation ($z_n$ here is $c_n z_n$ of the
+model above, so the loadings span the same subspace; their scale differs by
+$E[c^2]^{1/2}$, and the cross-fit re-estimates the latent covariance under the model
+above). With $c_n \sim \mathcal N(c_0, s^2)$ the posterior of $(c_n, z_n)$ is jointly
+Gaussian, with precision and linear term
+
+$$
+\begin{pmatrix} \nu_n + 1/s^2 & h_n^T \\ h_n & I + H_n \end{pmatrix},
+\qquad
+\begin{pmatrix} t_n + c_0/s^2 \\ g_n \end{pmatrix},
+$$
+
+so the E-step is closed form, no quadrature (`_mean_contrast_posterior`). The M-step for
+$W$ has the left-hand side $\sum_n \tilde P_n^* \tilde P_n\, E[z_n z_n^T]$ and the
+right-hand side $\sum_n \tilde P_n^*\big(\tilde y_n E[z_n]^T - \tilde P_n\mu\, E[c_n z_n]^T\big)$.
+
+The evidence of the latent does not depend on the contrast in this model, which removes
+the contrast bias of the variational E-step (`ppca_loading_uncertainty.md`, "Contrast bias
+from loadings the data do not determine"). The cross-fitted latent covariance, the contrast
+prior and the embedding use $c_n \tilde P_n(\mu + W z_n)$ whichever model fitted the loadings.
+
+It is the pipeline default with the variational E-step (`resolve_estimator_defaults`).
+Embedding scores on synthetic sets (contrast of standard deviation 0.3; "masks" is a focus
+and a complement mask, 30 components; one run each):
+
+| Set | `particle` | `mean` |
+|-----|-----------|--------|
+| Single particle, IgG, noise 10 | 0.634 | 0.633 |
+| Single particle, ribosome, noise 10 | 0.533 | 0.532 |
+| Tilt series, IgG, noise 10 | 0.898 | 0.895 |
+| Tilt series, IgG, noise 30 | 0.830 | 0.785 |
+| Tilt series, ribosome, noise 10 | 0.773 | 0.741 |
+| Tilt series, ribosome, noise 30 | 0.048 | 0.451 |
+| Tilt series, IgG, masks, noise 10 | 0.758 | 0.878 |
+| Tilt series, IgG, masks, noise 30 | 0.000 | 0.826 |
+| Tilt series, ribosome, masks, noise 30 | not run | 0.631 |
+
+All with the cross-fit means of `ppca_crossfit.md`, "The mean a fold is compared with".
+
 ## Tilt series
 
 For cryo-ET the EM treats every tilt image as an independent sample with its own latent and
@@ -120,12 +167,14 @@ pipeline default for tilt series (`--shared_contrast_across_tilts`, for the cova
 estimator too); `--no-shared_contrast_across_tilts` estimates one per tilt image, and PPCA then
 embeds with the pipeline's per-particle embedding.
 
-Tying the tilts of a particle to one latent inside the E-step (summing $H$, $g$, $h$ over
-the particle) was implemented and compared on six synthetic tilt-series datasets (21 tilts,
-3000 particles). It gave eigenvalues 5 to 10 times too small and worse embeddings in every
-case, so it is not used. The reason is not established; rescaling the loadings so that the
-average $E[zz^T]$ is the identity restored the eigenvalue scale on a small test but not the
-embedding.
+Tying the tilts of a particle to one latent and one contrast inside the E-step of the fit
+(summing the statistics over the particle, `group_ids` of `E_M_step_batch_half`) is the
+option `--ppca-tilt-latent particle`; the default is `image`. On synthetic tilt series (21
+tilts, 3000 particles, contrast of standard deviation 0.3) the per-particle fit embedded
+worse than the per-image fit with the contrast on the mean only: embedding score 0.60
+against 0.83 with a focus and a complement mask at noise level 30, and 0.73 against 0.79
+with one mask. With the masks one of its components followed the contrast (correlation 0.60
+between a coordinate and the simulated contrast, against 0.11).
 
 Not supported for tilt series: a reduced fitting box (`--ppca-downsample-resolution` other
 than `auto`, which keeps the pipeline box), `--ppca-embed-use-em-contrasts`, and the
