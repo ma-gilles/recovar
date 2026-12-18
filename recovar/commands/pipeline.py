@@ -570,6 +570,17 @@ def add_args(parser: argparse.ArgumentParser):
         ),
     )
     adv.add_argument(
+        "--ppca-tilt-latent",
+        dest="ppca_tilt_latent",
+        choices=("image", "particle"),
+        default="image",
+        help=(
+            "Tilt series, PPCA fit of the components: 'image' treats every tilt image as an independent sample; "
+            "'particle' gives the tilt images of a particle one latent variable and one contrast. The embedding "
+            "is per particle in both cases. Default image."
+        ),
+    )
+    adv.add_argument(
         "--ppca-pc-prior-update",
         dest="ppca_pc_prior_update",
         choices=("em", "mackay"),
@@ -1566,6 +1577,7 @@ def _run_ppca_refinement(
             loading_uncertainty=bool(getattr(args, "ppca_loading_uncertainty", False)),
             pc_prior=str(getattr(args, "ppca_pc_prior", "shared")),
             pc_prior_start=int(getattr(args, "ppca_pc_prior_start", 4)),
+            tilt_latent=str(getattr(args, "ppca_tilt_latent", "image")),
             pc_prior_update=str(getattr(args, "ppca_pc_prior_update", "em")),
             crossfit_images=(
                 _select_ppca_crossfit_images(fit_dataset, n_crossfit_covariance_images) if crossfit else None
@@ -2317,6 +2329,7 @@ def standard_recovar_pipeline(args):
                 "ppca_crossfit": ppca_result["crossfit"],
                 "ppca_pc_prior": str(getattr(args, "ppca_pc_prior", "shared")),
                 "ppca_pc_prior_start": int(getattr(args, "ppca_pc_prior_start", 4)),
+                "ppca_tilt_latent": str(getattr(args, "ppca_tilt_latent", "image")),
                 "ppca_pc_prior_update": str(getattr(args, "ppca_pc_prior_update", "em")),
                 "embedding_source": ppca_result["embedding_source"],
             }

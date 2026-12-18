@@ -205,6 +205,7 @@ def E_M_step_batch_half(
     contrast_variance=np.inf,
     loading_cov_shell=None,
     moments_out=None,
+    group_ids=None,
 ):
     """Half-spectrum, upper-triangular-LHS variant of :func:`E_M_step_batch`.
 
@@ -219,6 +220,11 @@ def E_M_step_batch_half(
     ``moments_out``: optional dict; receives ``second_moment_c`` (``E[c^2 | y]`` per image) and the
     statistics ``H``, ``g``, ``h`` of the latent likelihood for fixed loadings (``H`` without the
     loading-covariance term).
+
+    ``group_ids`` (one integer in ``[0, batch)`` per image): images with the same id share one
+    latent variable and one contrast, as the tilt images of a cryo-ET particle do. Their
+    statistics add up, the posterior is that of the group, and every image enters the M-step
+    sums with the posterior moments of its group. The moments are still returned per image.
     """
     basis_size = W_half.shape[1]
     tri_i, tri_j = np.triu_indices(basis_size)
@@ -268,10 +274,20 @@ def E_M_step_batch_half(
     H_fixed_loadings = H
     if loading_cov_shell is not None:
         H = H + _loading_covariance_latent_precision(ctf_squared_half, loading_cov_shell, image_shape).astype(H.dtype)
-        if contrast_mode == "none":
-            M_inv = jnp.linalg.inv(H + jnp.diag(z_prior_precision_diag)[None])
-            expected_zs = jnp.einsum("bkl,bl->bk", M_inv, g - h)
-            second_moment_zs = M_inv + linalg.broadcast_outer(expected_zs, jnp.conj(expected_zs))
+    # Statistics of the latent likelihood, one row per image; with group_ids one row per group
+    # slot (as many slots as images, the unused ones zero, so the compiled shapes do not change).
+    H_latent, g_latent, h_latent, t_latent, nu_latent, y_norm_sq_latent = H, g, h, t, nu, y_norm_sq
+    if group_ids is not None:
+        group_ids = jnp.asarray(group_ids, dtype=jnp.int32)
+        H_latent, g_latent, h_latent, t_latent, nu_latent, y_norm_sq_latent = (
+            jax.ops.segment_sum(stat, group_ids, num_segments=H.shape[0]) for stat in (H, g, h, t, nu, y_norm_sq)
+        )
+    if contrast_mode == "none" and (loading_cov_shell is not None or group_ids is not None):
+        M_inv = jnp.linalg.inv(H_latent + jnp.diag(z_prior_precision_diag)[None])
+        expected_zs = jnp.einsum("bkl,bl->bk", M_inv, g_latent - h_latent)
+        second_moment_zs = M_inv + linalg.broadcast_outer(expected_zs, jnp.conj(expected_zs))
+        if group_ids is not None:
+            expected_zs, second_moment_zs = expected_zs[group_ids], second_moment_zs[group_ids]
     ## TODO: WHY IS THIS OUTSIDE OF JIT?
     # --- Contrast dispatch (outside JIT) ---
     marginal_ll_batch = None
@@ -285,12 +301,12 @@ def E_M_step_batch_half(
         if eigenvalues is None:
             eigenvalues = jnp.ones(basis_size)
         result = contrast_posterior.solve_latent_posterior(
-            H=H,
-            g=g,
-            h=h,
-            t=t,
-            nu=nu,
-            y_norm_sq=y_norm_sq,
+            H=H_latent,
+            g=g_latent,
+            h=h_latent,
+            t=t_latent,
+            nu=nu_latent,
+            y_norm_sq=y_norm_sq_latent,
             lambdas=eigenvalues,
             contrast_mode=contrast_mode,
             contrast_nodes=contrast_grid,
@@ -306,6 +322,21 @@ def E_M_step_batch_half(
         mean_c = result.mean_c
         second_moment_c = result.second_moment_c
         marginal_ll_batch = result.marginal_ll
+        if group_ids is not None:
+            # Every image carries the posterior of its group; a group's likelihood counts once.
+            expected_zs, second_moment_zs, mean_cz, mean_c2z, second_moment_czz, mean_c, second_moment_c = (
+                moment[group_ids]
+                for moment in (
+                    expected_zs,
+                    second_moment_zs,
+                    mean_cz,
+                    mean_c2z,
+                    second_moment_czz,
+                    mean_c,
+                    second_moment_c,
+                )
+            )
+            marginal_ll_batch = marginal_ll_batch[jnp.asarray(np.unique(np.asarray(group_ids)))]
     if moments_out is not None:
         moments_out["second_moment_c"] = second_moment_c
         moments_out.update(H=H_fixed_loadings, g=g, h=h)
@@ -860,6 +891,16 @@ def _iter_processed_batches_half(experiment_dataset, batch_size):
         )
 
 
+def _particle_of_each_image(dataset):
+    """Particle of every image of a tilt-series dataset (indices local to ``dataset``)."""
+    particle_of_image = np.full(dataset.n_images, -1, dtype=np.int64)
+    for particle, images in enumerate(dataset.tilt_particles):
+        particle_of_image[np.asarray(images, dtype=np.int64)] = particle
+    if np.any(particle_of_image < 0):
+        raise ValueError("some tilt images belong to no particle")
+    return particle_of_image
+
+
 def EM_step_half(
     halfset_datasets,
     mean_estimate,
@@ -884,8 +925,13 @@ def EM_step_half(
     pc_mask_assignment=None,
     loading_cov_shell=None,
     extras_out=None,
+    tilt_latent="image",
 ):
     """Half-spectrum EM step for L2-regularized PPCA.
+
+    ``tilt_latent``: ``"particle"`` gives the tilt images of a cryo-ET particle one latent
+    variable and one contrast in the E-step (``group_ids`` of :func:`E_M_step_batch_half`);
+    ``"image"`` treats every tilt image as an independent sample. No effect on single particles.
 
     ``loading_cov_shell``: shell-averaged posterior covariance of the loadings from the previous
     M-step; makes the E-step variational (see :func:`E_M_step_batch_half`).
@@ -947,11 +993,18 @@ def EM_step_half(
     n_images_total = 0
 
     for ds in halfset_datasets:
+        particle_of_image = None
+        if tilt_latent == "particle" and getattr(ds, "tilt_series_flag", False):
+            particle_of_image = _particle_of_each_image(ds)
         for batch_half, ctf_params, rotation_matrices, translations, batch_image_ind in _iter_processed_batches_half(
             ds, batch_size
         ):
             noise_variance_half = ds.noise.get_half(batch_image_ind)
             _moments = {}
+            group_ids = None
+            if particle_of_image is not None:
+                # Batches pack whole particles: number the particles of this batch from 0.
+                group_ids = np.unique(particle_of_image[np.asarray(batch_image_ind)], return_inverse=True)[1]
             (
                 lhs_summed,
                 rhs_summed,
@@ -990,6 +1043,7 @@ def EM_step_half(
                 contrast_variance=contrast_variance,
                 loading_cov_shell=loading_cov_shell,
                 moments_out=_moments,
+                group_ids=group_ids,
             )
             second_moment_cs.append(np.array(_moments["second_moment_c"]))
             expected_zs.append(np.array(ez_batch))
@@ -2225,6 +2279,7 @@ def EM(
     pc_prior_start=4,
     pc_prior_update="em",
     pc_prior_fixed=None,
+    tilt_latent="image",
 ):
     """Run EM for L2-regularized PPCA.
 
@@ -2284,6 +2339,10 @@ def EM(
             every image keeps (fewer images, less evidence), the span the fold's images are scored
             with then misses those components, and their coordinates are undetermined
             (docs/math/ppca_crossfit.md).
+        tilt_latent: Tilt series only. ``"image"``: every tilt image is an independent sample in
+            the fit, with its own latent variable and contrast. ``"particle"``: the tilt images of
+            a particle share one latent variable and one contrast, the model the cross-fit and
+            the embedding use (docs/math/contrast_in_ppca_em.md, "Tilt series").
         pc_prior_start: First iteration whose M-step result updates the per-component prior.
         pc_prior_update: ``"em"`` (default) or ``"mackay"``: the fixed-point update of the
             per-component prior (:func:`_per_component_shell_prior`); same fixed points, MacKay's
@@ -2324,6 +2383,8 @@ def EM(
         raise ValueError("pc_prior_fixed is the prior of pc_prior='fixed' and is given with it only")
     if pc_prior_start < 0:
         raise ValueError(f"pc_prior_start must not be negative, got {pc_prior_start}")
+    if tilt_latent not in ("image", "particle"):
+        raise ValueError(f"tilt_latent must be 'image' or 'particle', got {tilt_latent!r}")
     if pc_prior_update not in ("em", "mackay"):
         raise ValueError(f"pc_prior_update must be 'em' or 'mackay', not {pc_prior_update!r}")
     if pc_prior_update != "em" and pc_prior != "ml":
@@ -2362,6 +2423,7 @@ def EM(
             pc_prior=pc_prior,
             pc_prior_start=pc_prior_start,
             pc_prior_update=pc_prior_update,
+            tilt_latent=tilt_latent,
         )
         if projcov_every > 0 or refitb_every > 0:
             raise ValueError("cross-fitting cannot be combined with the projected-covariance or RefitB refinements")
@@ -2480,6 +2542,7 @@ def EM(
             pc_mask_assignment=pc_mask_assignment,
             loading_cov_shell=loading_cov_shell,
             extras_out=_step_extras if loading_uncertainty else None,
+            tilt_latent=tilt_latent,
         )
         posterior_info = {"mean_c": np.asarray(mean_c, dtype=np.float32)}
         if loading_uncertainty:
