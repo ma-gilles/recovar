@@ -1612,6 +1612,7 @@ def _crossfit_em_fixture(monkeypatch, n_images=10):
 
     def fake_em_step_half(halfset_datasets, *_args, **_kwargs):
         seen["steps"].append([ds.indices for ds in halfset_datasets])
+        seen.setdefault("step_statistics_means", []).append(_kwargs.get("statistics_means"))
         fitted = W_step
         n_fitted = sum(ds.indices.size for ds in halfset_datasets)
         if len(halfset_datasets) == 1:
@@ -1875,6 +1876,37 @@ def test_em_crossfit_compares_each_fold_with_the_mean_given_for_it(monkeypatch, 
     for step, before in zip(seen["steps"], steps_before):
         for indices, indices_before in zip(step, before):
             np.testing.assert_array_equal(indices, indices_before)
+
+
+@pytest.mark.parametrize("n_folds", [2, 3])
+def test_em_gives_every_fit_the_statistics_mean_of_the_half_set_of_its_images(monkeypatch, n_folds):
+    n_images = 12
+    ppca_impl, dataset, W_initial, _W_step, _B, seen = _crossfit_em_fixture(monkeypatch, n_images=n_images)
+    statistics_means = [np.full(64, 1.0, dtype=np.complex64), np.full(64, 2.0, dtype=np.complex64)]
+    ppca_impl.EM(
+        dataset,
+        np.zeros(64, dtype=np.complex64),
+        W_initial,
+        np.ones((64, 2), dtype=np.float32),
+        EM_iter=1,
+        crossfit_images=np.arange(n_images),
+        crossfit_folds=n_folds,
+        statistics_means=statistics_means,
+    )
+    assert len(seen["steps"]) == 1 + n_folds
+    for step, means in zip(seen["steps"], seen["step_statistics_means"]):
+        assert len(means) == len(step)
+        for indices, mean in zip(step, means):
+            # Even images are half-set 0, odd images half-set 1.
+            assert np.all(indices % 2 == indices[0] % 2)
+            assert mean is statistics_means[indices[0] % 2]
+
+
+def test_em_refuses_statistics_means_that_do_not_match_the_datasets(monkeypatch):
+    ppca_impl, dataset, W_initial, _W_step, _B, _seen = _crossfit_em_fixture(monkeypatch)
+    arguments = (dataset, np.zeros(64, dtype=np.complex64), W_initial, np.ones((64, 2), dtype=np.float32))
+    with pytest.raises(ValueError, match="3 statistics means for 2 datasets"):
+        ppca_impl.EM(*arguments, EM_iter=1, statistics_means=[np.zeros(64, dtype=np.complex64)] * 3)
 
 
 def test_em_refuses_crossfit_means_that_do_not_match_the_folds(monkeypatch):
@@ -2358,14 +2390,14 @@ def _run_e_step_no_stats(d, **kwargs):
     )  # fmt: skip
 
 
-def _e_step_inner_outputs(d, compute_ll=True):
+def _e_step_inner_outputs(d, compute_ll=True, **kwargs):
     from recovar.ppca.ppca import _e_step_half_inner
 
     return _e_step_half_inner(
         jnp.asarray(d["images_half"]), jnp.asarray(d["mean_full"]), jnp.asarray(d["W_half"]), d["CTF_params"],
         d["rotation_matrices"], d["translations"], d["voxel_size"], d["noise_variance_half"], d["image_shape"],
         d["volume_shape"], d["ctf_evaluator"], compute_ll, "cubic", "linear_interp",
-        jnp.ones(d["basis_size"], dtype=np.float32),
+        jnp.ones(d["basis_size"], dtype=np.float32), **kwargs,
     )  # fmt: skip
 
 
@@ -2580,6 +2612,85 @@ def test_E_M_step_batch_half_mean_contrast_with_groups():
     np.testing.assert_allclose(np.asarray(ez), np.asarray(reference[2])[group_ids], rtol=2e-3, atol=1e-4)
     np.testing.assert_allclose(np.asarray(smz), np.asarray(reference[4])[group_ids], rtol=2e-3, atol=1e-4)
     np.testing.assert_allclose(np.asarray(mean_c), [0.7, 0.7, 1.3, 1.3, 1.3], atol=0.1)
+
+
+def _another_mean(d, rng):
+    """A second mean volume in the layout of ``d["mean_full"]`` (Fourier, Hermitian)."""
+    real_volume = rng.normal(size=d["volume_shape"]).astype(np.float32)
+    spectrum = np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(real_volume), norm="backward"))
+    return spectrum.reshape(-1).astype(np.asarray(d["mean_full"]).dtype)
+
+
+def test_e_step_statistics_mean_enters_h_t_nu_and_not_the_projected_mean():
+    rng = np.random.default_rng(43)
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=5, basis_size=2)
+    other = _another_mean(d, rng)
+
+    mixed = _e_step_inner_outputs(d, mean_for_statistics=jnp.asarray(other))
+    with_fit_mean = _e_step_inner_outputs(d)
+    with_other_mean = _e_step_inner_outputs(dict(d, mean_full=other))
+
+    # H, g and |y|^2 do not involve the mean; h, t, nu and the likelihood follow the statistics mean.
+    for index in (7, 8, 12):
+        np.testing.assert_array_equal(np.asarray(mixed[index]), np.asarray(with_fit_mean[index]))
+    for index in (0, 1, 6, 9, 10, 11):
+        np.testing.assert_allclose(np.asarray(mixed[index]), np.asarray(with_other_mean[index]), rtol=1e-6)
+        assert not np.allclose(np.asarray(mixed[index]), np.asarray(with_fit_mean[index]), rtol=1e-3)
+    # The whitened projected mean handed to the M-step is the one of the fit.
+    np.testing.assert_array_equal(np.asarray(mixed[4]), np.asarray(with_fit_mean[4]))
+    assert not np.allclose(np.asarray(mixed[4]), np.asarray(with_other_mean[4]), rtol=1e-3)
+
+
+def _statistics_mean_step(d, fit_mean, mean_for_statistics, compute_stats):
+    from recovar.ppca.ppca import E_M_step_batch_half, _tri_size
+
+    moments = {}
+    out = E_M_step_batch_half(
+        d["images_half"], jnp.zeros((d["half_volume_size"], _tri_size(2)), dtype=np.float32),
+        jnp.zeros((d["half_volume_size"], 2), dtype=np.complex64), jnp.asarray(fit_mean), d["W_half"],
+        d["CTF_params"], d["rotation_matrices"], d["translations"], d["image_shape"], d["volume_shape"],
+        d["grid_size"], d["voxel_size"], d["noise_variance_half"], d["ctf_evaluator"], compute_ll=True,
+        compute_stats=compute_stats, contrast_mode="marginalize", contrast_variance=0.09, moments_out=moments,
+        mean_for_statistics=mean_for_statistics,
+    )  # fmt: skip
+    posteriors = [np.asarray(out[i]) for i in (2, 3, 6)] + [np.asarray(moments["second_moment_c"])]
+    return np.asarray(out[0]), np.asarray(out[1]), posteriors
+
+
+def test_E_M_step_batch_half_statistics_mean_sets_the_posteriors():
+    rng = np.random.default_rng(47)
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=5, basis_size=2)
+    d = _give_images_a_contrast(d, [0.7, 0.9, 1.0, 1.1, 1.3], rng)
+    statistics_mean = _another_mean(d, rng)
+
+    # The posteriors are those of an E-step whose only mean is the statistics mean.
+    _, _, posteriors = _statistics_mean_step(d, d["mean_full"], jnp.asarray(statistics_mean), False)
+    _, _, reference = _statistics_mean_step(d, statistics_mean, None, False)
+    _, _, with_fit_mean = _statistics_mean_step(d, d["mean_full"], None, False)
+    for value, expected in zip(posteriors, reference):
+        np.testing.assert_allclose(value, expected, rtol=1e-5, atol=1e-6)
+    assert not np.allclose(posteriors[2], with_fit_mean[2], rtol=1e-2)
+
+
+@pytest.mark.gpu
+def test_E_M_step_batch_half_fit_mean_sets_the_right_hand_side_under_a_statistics_mean():
+    rng = np.random.default_rng(47)
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=5, basis_size=2)
+    d = _give_images_a_contrast(d, [0.7, 0.9, 1.0, 1.1, 1.3], rng)
+    statistics_mean = jnp.asarray(_another_mean(d, rng))
+    first_fit_mean, second_fit_mean = np.asarray(d["mean_full"]), _another_mean(d, rng)
+
+    lhs, rhs, _ = _statistics_mean_step(d, first_fit_mean, statistics_mean, True)
+    lhs_reference, rhs_reference, _ = _statistics_mean_step(d, np.asarray(statistics_mean), None, True)
+    # The left-hand side follows the posteriors, so the statistics mean.
+    np.testing.assert_allclose(lhs, lhs_reference, rtol=1e-5, atol=1e-6 * np.abs(lhs_reference).max())
+    scale = np.abs(rhs).max()
+    assert np.abs(rhs - rhs_reference).max() > 1e-2 * scale
+    # With the posteriors fixed, the right-hand side is affine in the mean of the fit.
+    _, rhs_second, _ = _statistics_mean_step(d, second_fit_mean, statistics_mean, True)
+    _, rhs_middle, _ = _statistics_mean_step(d, 0.5 * (first_fit_mean + second_fit_mean), statistics_mean, True)
+    np.testing.assert_allclose(rhs + rhs_second, 2.0 * rhs_middle, atol=2e-4 * scale)
+    assert np.abs(rhs - rhs_second).max() > 1e-2 * scale
 
 
 def test_em_rejects_an_unknown_contrast_scaling():

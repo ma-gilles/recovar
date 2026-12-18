@@ -1585,8 +1585,10 @@ def _run_ppca_refinement(
         fit_mean = means.combined
         fit_masks = focus_masks
         fit_dilated_mask = dilated_volume_mask
-        # Cross-fit: the images of a fold are compared with the regularized mean reconstructed
-        # without them (docs/math/ppca_crossfit.md, "The mean a fold is compared with").
+        # An image is compared with a regularized mean reconstructed without it: in the E-steps of
+        # the fit that of the other half-set, in the cross-fit that of the other folds
+        # (docs/math/ppca_crossfit.md, "The mean a fold is compared with").
+        statistics_means = [means.corrected1reg, means.corrected0reg]
         crossfit_means = (
             _means_without_each_fold(dataset, means, n_crossfit_folds, batch_size, mean_noise_variance)
             if crossfit
@@ -1598,11 +1600,15 @@ def _run_ppca_refinement(
             fit_mean, (*fit_masks, fit_dilated_mask) = ppca_downsample.crop_mean_and_masks(
                 fit_mean, [*focus_masks, dilated_volume_mask], dataset.volume_shape, target_size
             )
-            if crossfit_means is not None:
-                crossfit_means = [
+            statistics_means, crossfit_means = (
+                None
+                if fold_means is None
+                else [
                     ppca_downsample.crop_mean_and_masks(fold_mean, [], dataset.volume_shape, target_size)[0]
-                    for fold_mean in crossfit_means
+                    for fold_mean in fold_means
                 ]
+                for fold_means in (statistics_means, crossfit_means)
+            )
 
         W_init = _make_ppca_initial_loading(fit_dataset.volume_size, basis_size, volume_shape=fit_dataset.volume_shape)
         prior_info = ppca_prior_estimation.estimate_hybrid_shell_prior_from_data(
@@ -1651,6 +1657,7 @@ def _run_ppca_refinement(
             crossfit_folds=n_crossfit_folds,
             crossfit_noise_scale=crossfit_noise_scale,
             crossfit_means=crossfit_means,
+            statistics_means=statistics_means,
         )
 
     mean_power = float(np.sum(np.abs(np.asarray(fit_mean)) ** 2))

@@ -323,7 +323,7 @@ $U$'s is; $U$ is fitted on twice as many images, and it is the basis that is sto
 
 ## The mean a fold is compared with
 
-The statistics of an image involve the mean through $h = (AU)^H A\mu$, $t = y^H A\mu$ and
+(Also the mean an image is compared with in the E-steps of the fits.) The statistics of an image involve the mean through $h = (AU)^H A\mu$, $t = y^H A\mu$ and
 $\nu = |A\mu|^2$ (`contrast_in_ppca_em.md`), and the contrast is read from $t$ and $\nu$: with
 no components and a flat prior, $\hat c = t/\nu$. The mean of the fit, $\hat\mu$, is the
 average of the two unregularized half-set reconstructions. It is the true mean plus the noise
@@ -345,8 +345,7 @@ unregularized reconstruction has most of its voxels at resolutions where it hold
 noise. The same happens under the full model, since the components change $t$ and $\nu$ by
 terms that do not involve $\delta$.
 
-Two changes remove it, and the cross-fit makes both (`crossfit_means` of `EM`,
-`_means_without_each_fold` in the pipeline):
+Two changes remove it:
 
 1. The mean is the regularized reconstruction, the posterior mean of the density under the
    spectral prior of the mean estimation, $m = f\hat\mu$ with the Wiener filter
@@ -354,18 +353,35 @@ Two changes remove it, and the cross-fit makes both (`crossfit_means` of `EM`,
    and the part of $t$ that carries the contrast is $c \sum_k f_k S_k$: the slope is one.
    (Replacing a noisy regressor by its conditional expectation is the usual correction for
    errors in variables.)
-2. It is reconstructed without the image's fold, so that the image's noise is not in it:
-   the term $\sum_k f_k L_k$ in $t$, which would add a constant to every contrast, is gone.
+2. It is reconstructed without the image, so that the image's noise is not in it: the term
+   $\sum_k f_k L_k$ in $t$, which would add a constant to every contrast, is gone.
 
-For two folds these are the regularized reconstructions of the half-sets, which the mean
-estimation already makes (`corrected0reg`, `corrected1reg`): fold $k$ is compared with the
-one of the other half-set. With more folds the mean is reconstructed once per fold from the
-other images, under the same prior (`get_regularized_mean_of_images`). Only the statistics
-of the cross-fit change (latent covariance, contrast prior, posteriors). The fits of the
-loadings keep $\hat\mu$: each image's residual $y - \hat c A\hat\mu$ is orthogonal to
-$A\hat\mu$ whatever the accuracy of $\hat c$, so a compressed contrast does not put the mean
-into the components, and a regularized mean would leave the part of the true mean that the
-filter removes, $(1 - f)\mu$, in every residual.
+Together they are what the E-step asks for once the mean is an estimate: the likelihood of
+image $i$ given the other images is that of $c\,A_i(m_{-i} + W z)$ with $m_{-i}$ the
+expectation of the density given those images (the added variance of $m_{-i}$ is neglected).
+The other half-set stands in for "the other images".
+
+Where it is used:
+
+- **Cross-fit** (`crossfit_means` of `EM`, `_means_without_each_fold` in the pipeline): the
+  statistics of fold $k$ (latent covariance, contrast prior, posteriors) use the regularized
+  mean reconstructed without fold $k$. For two folds these are the regularized
+  reconstructions of the half-sets, which the mean estimation already makes
+  (`corrected0reg`, `corrected1reg`): fold $k$ is compared with the one of the other
+  half-set. With more folds the mean is reconstructed once per fold from the other images,
+  under the same prior (`get_regularized_mean_of_images`).
+- **E-steps of the fits** (`statistics_means` of `EM`): $h$, $t$ and $\nu$ of an image of
+  half-set $k$ use the regularized mean of the other half-set, in the fit on every image and
+  in the fits without a fold. With a compressed contrast the fit leaves
+  $(c_i - \hat c_i)\,A_i\mu$ in the residual of every image, a variation along the mean that
+  the components can pick up as heterogeneity.
+
+The M-step keeps $\hat\mu$, the estimate from every image, in the term it subtracts
+($E[c^2 z]\,A^H A\hat\mu$ on its right-hand side). Subtracting the mean of the other half-set
+there would leave $\hat\mu_k - m_{1-k}$ in the average residual of half-set $k$: the
+difference of the two half-set reconstructions, of opposite sign in the two half-sets, as
+large as the noise of a half-set mean in every resolved voxel, which a component could then
+represent with a latent that separates the half-sets.
 
 Measured on synthetic sets with a true contrast of standard deviation 0.3, least-squares
 contrast $t/\nu$ without components against the simulated contrast (slope, intercept;
