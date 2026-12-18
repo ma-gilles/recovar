@@ -1371,6 +1371,32 @@ def _em_posteriors_in_dataset_order(dataset, *arrays):
     return out
 
 
+def _means_without_each_fold(dataset, means, n_folds, batch_size, noise_variance):
+    """Regularized mean reconstructed without each cross-fit fold, in fold order (Fourier).
+
+    What the images of a fold are compared with in the cross-fit (``crossfit_means`` of
+    :func:`recovar.ppca.ppca.EM`): the posterior mean of the density given the other images. Two
+    folds are the half-sets, whose regularized reconstructions the mean estimation already made;
+    with more folds one reconstruction per fold, under the same spectral prior.
+    """
+    if n_folds == 2:
+        # Fold k is half-set k (ppca._crossfit_folds): without it, the other half-set.
+        return [means.corrected1reg, means.corrected0reg]
+    if noise_variance is None:
+        raise ValueError("the means without each cross-fit fold need the noise variance of the mean estimation")
+    folds = [np.concatenate(fold) for fold in ppca_module._crossfit_folds(dataset, n_folds)]
+    all_images = np.sort(np.concatenate(folds))
+    return [
+        homogeneous.get_regularized_mean_of_images(
+            ppca_module._dataset_of_images(dataset, np.setdiff1d(all_images, fold)),
+            batch_size,
+            noise_variance,
+            means.prior,
+        )
+        for fold in folds
+    ]
+
+
 def _select_ppca_crossfit_images(dataset, n_images=0, seed=0):
     """Images whose statistics fit the cross-fitted latent covariance (``ppca.EM``, ``crossfit_images``).
 
@@ -1430,8 +1456,12 @@ def _run_ppca_refinement(
     zdim_for_rest,
     *,
     solvent_mask,
+    mean_noise_variance=None,
 ):
     """Run PPCA EM and return pipeline-compatible arrays.
+
+    ``mean_noise_variance`` is the noise variance the mean was reconstructed with; a cross-fit on
+    more than two folds needs it to reconstruct the mean without each fold.
 
     With ``--ppca-projected-covariance`` (i.e. ``args.ppca_projected_covariance``)
     a single projected-covariance refinement is folded into the *last* EM
@@ -1555,12 +1585,24 @@ def _run_ppca_refinement(
         fit_mean = means.combined
         fit_masks = focus_masks
         fit_dilated_mask = dilated_volume_mask
+        # Cross-fit: the images of a fold are compared with the regularized mean reconstructed
+        # without them (docs/math/ppca_crossfit.md, "The mean a fold is compared with").
+        crossfit_means = (
+            _means_without_each_fold(dataset, means, n_crossfit_folds, batch_size, mean_noise_variance)
+            if crossfit
+            else None
+        )
         if target_size < source_size:
             directory = temporary_files.enter_context(tempfile.TemporaryDirectory(prefix="ppca-", dir=args.outdir))
             fit_dataset = ppca_downsample.make_fitting_dataset(dataset, target_size, directory, batch_size, gpu_memory)
             fit_mean, (*fit_masks, fit_dilated_mask) = ppca_downsample.crop_mean_and_masks(
                 fit_mean, [*focus_masks, dilated_volume_mask], dataset.volume_shape, target_size
             )
+            if crossfit_means is not None:
+                crossfit_means = [
+                    ppca_downsample.crop_mean_and_masks(fold_mean, [], dataset.volume_shape, target_size)[0]
+                    for fold_mean in crossfit_means
+                ]
 
         W_init = _make_ppca_initial_loading(fit_dataset.volume_size, basis_size, volume_shape=fit_dataset.volume_shape)
         prior_info = ppca_prior_estimation.estimate_hybrid_shell_prior_from_data(
@@ -1608,6 +1650,7 @@ def _run_ppca_refinement(
             ),
             crossfit_folds=n_crossfit_folds,
             crossfit_noise_scale=crossfit_noise_scale,
+            crossfit_means=crossfit_means,
         )
 
     mean_power = float(np.sum(np.abs(np.asarray(fit_mean)) ** 2))
@@ -2330,6 +2373,7 @@ def standard_recovar_pipeline(args):
                 focus_masks,
                 zdim_for_rest,
                 solvent_mask=volume_mask,
+                mean_noise_variance=noise_var_from_hf,
             )
             u = {"rescaled": ppca_result["u_rescaled"], "real": None}
             s = {"rescaled": ppca_result["s_rescaled"], "real": None}

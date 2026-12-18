@@ -321,6 +321,71 @@ earlier map shrinks the coordinate by the cosine, the projection divides the mea
 part by it. The first is right if $W_{-k}$'s span is the better estimate, the second if
 $U$'s is; $U$ is fitted on twice as many images, and it is the basis that is stored.
 
+## The mean a fold is compared with
+
+The statistics of an image involve the mean through $h = (AU)^H A\mu$, $t = y^H A\mu$ and
+$\nu = |A\mu|^2$ (`contrast_in_ppca_em.md`), and the contrast is read from $t$ and $\nu$: with
+no components and a flat prior, $\hat c = t/\nu$. The mean of the fit, $\hat\mu$, is the
+average of the two unregularized half-set reconstructions. It is the true mean plus the noise
+of every image it was reconstructed from, $\hat\mu = \mu + \delta$. Write
+$S = |A\mu|^2$ for the power of the true mean in an image (whitened, like everything here)
+and $L = E|A\delta|^2$ for that of the noise of the mean. Then, for an image of contrast $c$,
+
+$$E[\nu] = S + L,\qquad E[t] = c\,S + L .$$
+
+The $L$ in $t$ is the image's own noise: it went into $\hat\mu$, so $y$ and $A\hat\mu$ share
+it, and the expected product is the same $L$ (the leverage of the image in the
+reconstruction). The least-squares contrast is therefore
+
+$$\hat c \approx \frac{c\,S + L}{S + L} = 1 + \frac{S}{S + L}\,(c - 1),$$
+
+compressed towards one by $S/(S+L)$. $L$ does not shrink with the noise of the image: it is
+about the number of voxels of the reconstruction divided by the number of particles, and an
+unregularized reconstruction has most of its voxels at resolutions where it holds only
+noise. The same happens under the full model, since the components change $t$ and $\nu$ by
+terms that do not involve $\delta$.
+
+Two changes remove it, and the cross-fit makes both (`crossfit_means` of `EM`,
+`_means_without_each_fold` in the pipeline):
+
+1. The mean is the regularized reconstruction, the posterior mean of the density under the
+   spectral prior of the mean estimation, $m = f\hat\mu$ with the Wiener filter
+   $f = S_k/(S_k + L_k)$ per shell $k$. Then $E[\nu] = \sum_k f_k^2 (S_k + L_k) = \sum_k f_k S_k$
+   and the part of $t$ that carries the contrast is $c \sum_k f_k S_k$: the slope is one.
+   (Replacing a noisy regressor by its conditional expectation is the usual correction for
+   errors in variables.)
+2. It is reconstructed without the image's fold, so that the image's noise is not in it:
+   the term $\sum_k f_k L_k$ in $t$, which would add a constant to every contrast, is gone.
+
+For two folds these are the regularized reconstructions of the half-sets, which the mean
+estimation already makes (`corrected0reg`, `corrected1reg`): fold $k$ is compared with the
+one of the other half-set. With more folds the mean is reconstructed once per fold from the
+other images, under the same prior (`get_regularized_mean_of_images`). Only the statistics
+of the cross-fit change (latent covariance, contrast prior, posteriors). The fits of the
+loadings keep $\hat\mu$: each image's residual $y - \hat c A\hat\mu$ is orthogonal to
+$A\hat\mu$ whatever the accuracy of $\hat c$, so a compressed contrast does not put the mean
+into the components, and a regularized mean would leave the part of the true mean that the
+filter removes, $(1 - f)\mu$, in every residual.
+
+Measured on synthetic sets with a true contrast of standard deviation 0.3, least-squares
+contrast $t/\nu$ without components against the simulated contrast (slope, intercept;
+`report/et_contrast/contrast_raw_means_20031421.out` of the 2026-12 campaign):
+
+| set (box 128) | mean of the fit | regularized, all images | regularized, own half-set | regularized, other half-set |
+| --- | --- | --- | --- | --- |
+| tilt series, IgG, noise 1 | 0.86, 0.15 | 1.00, 0.05 | 1.01, 0.08 | 1.00, 0.01 |
+| tilt series, IgG, noise 10 | 0.41, 0.63 | 1.01, 0.17 | 1.03, 0.26 | 1.02, 0.01 |
+| tilt series, IgG, noise 30 | 0.19, 0.86 | 1.03, 0.36 | 1.06, 0.59 | 1.04, 0.01 |
+| tilt series, ribosome assembly, noise 10 | 0.26, 0.79 | 1.04, 0.34 | 1.05, 0.48 | 1.04, 0.00 |
+| single particles, IgG, noise 1 | 0.94, 0.06 | 1.01, 0.04 | 1.01, 0.07 | 1.01, 0.00 |
+| single particles, IgG, noise 10 | 0.62, 0.41 | 1.02, 0.16 | 1.02, 0.24 | 1.02, 0.00 |
+
+The tilt-series sets have 3,000 particles of 21 tilt images, the single-particle sets
+100,000 images; $L$ is about 170 per tilt-series particle and 5 per single-particle image.
+The correlation with the simulated contrast rises with the regularized means (IgG tilt
+series: 0.87 to 0.91 at noise 10, 0.62 to 0.80 at noise 30), because shells that hold only
+noise no longer enter $t$.
+
 ## Multi-mask fits
 
 Components belong to masks and cannot be rotated across masks. The projections and the

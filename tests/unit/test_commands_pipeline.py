@@ -1127,6 +1127,7 @@ def _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, **arguments):
         seen["crossfit_images"] = kwargs["crossfit_images"]
         seen["crossfit_folds"] = kwargs["crossfit_folds"]
         seen["crossfit_noise_scale"] = kwargs["crossfit_noise_scale"]
+        seen["crossfit_means"] = kwargs["crossfit_means"]
         seen["pc_prior_start"] = kwargs["pc_prior_start"]
         coords = np.stack([order, -order], axis=1).astype(np.float32)
         posterior_info = {"mean_c": 1.0 + 0.01 * order.astype(np.float32)}
@@ -1152,6 +1153,15 @@ def _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, **arguments):
         lambda *a, **k: {"W_prior": np.ones((8, q), dtype=np.float32)},
     )
     monkeypatch.setattr(pipeline_cmd.ppca_module, "EM", _fake_em)
+    means_without_each_fold = pipeline_cmd._means_without_each_fold
+
+    def _recording_means_without_each_fold(dataset_, means_, n_folds, batch_size, noise_variance):
+        seen["means_without_each_fold"] = (dataset_, means_, n_folds, batch_size, noise_variance)
+        if n_folds == 2:
+            return means_without_each_fold(dataset_, means_, n_folds, batch_size, noise_variance)
+        return [f"mean without fold {k}" for k in range(n_folds)]
+
+    monkeypatch.setattr(pipeline_cmd, "_means_without_each_fold", _recording_means_without_each_fold)
     options = dict(
         ppca_zdim=q,
         ppca_contrast_mode="auto",
@@ -1164,9 +1174,15 @@ def _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, **arguments):
         tilt_series=False,
     )
     options.update(arguments)
+    seen["means"] = SimpleNamespace(
+        combined=np.zeros(8, dtype=np.complex64),
+        corrected0reg=np.full(8, 1.0, dtype=np.complex64),
+        corrected1reg=np.full(8, 2.0, dtype=np.complex64),
+    )
+    seen["mean_noise_variance"] = np.ones(3, dtype=np.float32)
     result = pipeline_cmd._run_ppca_refinement(
         dataset,
-        SimpleNamespace(combined=np.zeros(8, dtype=np.complex64)),
+        seen["means"],
         np.ones((2, 2, 2), dtype=np.float32),
         SimpleNamespace(zs_dim_to_test=[q]),
         SimpleNamespace(**options),
@@ -1176,6 +1192,7 @@ def _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, **arguments):
         focus_masks=[np.ones((2, 2, 2), dtype=np.float32)],
         zdim_for_rest=20,
         solvent_mask=np.ones((2, 2, 2), dtype=np.float32),
+        mean_noise_variance=seen["mean_noise_variance"],
     )
     return result, seen, n_images, q
 
@@ -1221,6 +1238,52 @@ def test_run_ppca_refinement_passes_the_number_of_crossfit_folds(monkeypatch):
         _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit_folds=5)
     with pytest.raises(ValueError, match="at least 2"):
         _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit=True, ppca_crossfit_folds=1)
+
+
+def test_run_ppca_refinement_compares_each_fold_with_the_mean_reconstructed_without_it(monkeypatch):
+    # Two folds are the half-sets: fold 0 is compared with the regularized mean of half-set 1.
+    _, seen, _, _ = _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit=True)
+    assert len(seen["crossfit_means"]) == 2
+    assert seen["crossfit_means"][0] is seen["means"].corrected1reg
+    assert seen["crossfit_means"][1] is seen["means"].corrected0reg
+
+    # More folds: one reconstruction per fold, from the noise variance of the mean estimation.
+    _, seen, _, _ = _run_ppca_refinement_with_a_crossfitting_em(monkeypatch, ppca_crossfit=True, ppca_crossfit_folds=3)
+    assert seen["crossfit_means"] == [f"mean without fold {k}" for k in range(3)]
+    _dataset, means, n_folds, batch_size, noise_variance = seen["means_without_each_fold"]
+    assert means is seen["means"] and n_folds == 3 and batch_size == 4
+    assert noise_variance is seen["mean_noise_variance"]
+
+
+def test_means_without_each_fold_reconstructs_from_the_other_images(monkeypatch):
+    n_images = 12
+    halfset_indices = [np.arange(0, n_images, 2), np.arange(1, n_images, 2)]
+    dataset = SimpleNamespace(
+        tilt_series_flag=False,
+        halfset_local_image_indices=lambda k: halfset_indices[k],
+        prefers_independent_halfset_datasets=lambda: False,
+        subset=lambda indices: SimpleNamespace(indices=np.asarray(indices)),
+    )
+    means = SimpleNamespace(corrected0reg="half 0", corrected1reg="half 1", prior="prior")
+    calls = []
+
+    def fake_regularized_mean(subset, batch_size, noise_variance, mean_prior):
+        calls.append((subset.indices, batch_size, noise_variance, mean_prior))
+        return len(calls)
+
+    monkeypatch.setattr(pipeline_cmd.homogeneous, "get_regularized_mean_of_images", fake_regularized_mean)
+
+    assert pipeline_cmd._means_without_each_fold(dataset, means, 2, 4, None) == ["half 1", "half 0"]
+    assert calls == []
+
+    out = pipeline_cmd._means_without_each_fold(dataset, means, 3, 4, "noise")
+    assert out == [1, 2, 3]
+    folds = [np.concatenate(fold) for fold in pipeline_cmd.ppca_module._crossfit_folds(dataset, 3)]
+    for (indices, batch_size, noise_variance, mean_prior), fold in zip(calls, folds):
+        np.testing.assert_array_equal(indices, np.setdiff1d(np.arange(n_images), fold))
+        assert (batch_size, noise_variance, mean_prior) == (4, "noise", "prior")
+    with pytest.raises(ValueError, match="need the noise variance"):
+        pipeline_cmd._means_without_each_fold(dataset, means, 3, 4, None)
 
 
 def test_run_ppca_refinement_passes_the_per_component_prior_start(monkeypatch):

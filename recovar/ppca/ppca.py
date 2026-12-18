@@ -2130,7 +2130,7 @@ def _fold_span_bases(W_half, U_real, volume_shape, pc_mask_assignment=None):
 
 def _crossfit_latent_model(
     datasets_and_loadings,
-    mean_for_slicing,
+    means_for_slicing,
     W_half,
     volume_shape,
     batch_size,
@@ -2151,7 +2151,8 @@ def _crossfit_latent_model(
     ``W = U diag(sqrt(s)) Vt`` with ``U`` orthonormal. The M-step returns the mode of ``W`` under
     its prior, which shrinks ``s``, and the images that selected the components over-state the
     variance along them. ``datasets_and_loadings`` pairs each set of images with loadings
-    re-estimated without them (:func:`_fold_span_bases` gives two bases of their span).
+    re-estimated without them (:func:`_fold_span_bases` gives two bases of their span), and
+    ``means_for_slicing`` gives the mean each set is compared with, in the same order.
 
     The covariance ``B`` of the coordinates along ``U`` is fitted with each image measured along
     the orthonormal basis of that span nearest to ``U`` (``aligned``): directions fitted without
@@ -2182,6 +2183,8 @@ def _crossfit_latent_model(
     projected, aligned, cosines = zip(
         *(_fold_span_bases(loadings, U_real, volume_shape, pc_mask_assignment) for _, loadings in datasets_and_loadings)
     )
+    if len(means_for_slicing) != len(datasets_and_loadings):
+        raise ValueError(f"{len(means_for_slicing)} means for {len(datasets_and_loadings)} sets of images")
     parts = [
         _latent_statistics(
             dataset,
@@ -2191,7 +2194,7 @@ def _crossfit_latent_model(
             disc_type_mean=disc_type_mean,
             disc_type=disc_type,
         )
-        for (dataset, _), basis in zip(datasets_and_loadings, aligned)
+        for (dataset, _), basis, mean_for_slicing in zip(datasets_and_loadings, aligned, means_for_slicing)
     ]
     stats = {name: np.concatenate([part[name] for part in parts], axis=0) for name in parts[0]}
     fit = _fit_latent_covariance(
@@ -2333,6 +2336,7 @@ def EM(
     crossfit_images=None,
     crossfit_folds=2,
     crossfit_noise_scale=False,
+    crossfit_means=None,
     fit_datasets=None,
     pc_prior="shared",
     pc_prior_start=4,
@@ -2386,6 +2390,17 @@ def EM(
             components leave out then goes to the noise of each image's latent instead of the
             latent covariance, and the posteriors are computed with the image noise multiplied by
             that scale.
+        crossfit_means: With cross-fitting, one mean estimate (Fourier, like ``mean_estimate``) per
+            fold: the regularized mean reconstructed without that fold. The images of a fold are
+            compared with it wherever the cross-fit computes their statistics (latent covariance,
+            contrast prior, posteriors). ``mean_estimate`` holds the noise of every image it was
+            reconstructed from, so the least-squares contrast of an image against it is
+            ``(c S + L) / (S + L)`` in place of ``c`` (``S`` the power of the true mean in the
+            image, ``L`` that of the noise of the mean): the contrasts are compressed towards one.
+            Against the posterior mean of the density given the other images the slope is one and
+            there is no offset (docs/math/ppca_crossfit.md, "The mean a fold is compared with").
+            None (default) compares every fold with ``mean_estimate``. The fits themselves always
+            use ``mean_estimate``.
 
         pc_prior: ``"shared"`` (default): the prior variance of the loadings is ``W_prior``
             throughout. ``"ml"``: from EM iteration ``pc_prior_start`` (0-based) on, one prior
@@ -2465,6 +2480,8 @@ def EM(
             f"pc_prior={pc_prior!r} cannot be combined with the projected-covariance or RefitB rotations of W"
         )
     covariance_datasets = None
+    if crossfit_means is not None and crossfit_images is None:
+        raise ValueError("crossfit_means needs crossfit_images")
     if crossfit_images is not None:
         if fit_datasets is not None:
             raise ValueError("cross-fitting fits the half-sets itself; fit_datasets cannot be given with it")
@@ -2499,6 +2516,8 @@ def EM(
             raise ValueError("cross-fitting cannot be combined with the noise update")
         crossfit_images = np.unique(np.asarray(crossfit_images, dtype=np.int64))
         folds = _crossfit_folds(experiment_dataset, crossfit_folds)
+        if crossfit_means is not None and len(crossfit_means) != len(folds):
+            raise ValueError(f"crossfit_means has {len(crossfit_means)} means for {len(folds)} folds")
         per_fold = [np.intersect1d(np.concatenate(fold), crossfit_images) for fold in folds]
         if min(indices.size for indices in per_fold) == 0:
             raise ValueError(
@@ -2892,9 +2911,17 @@ def EM(
     print("=" * 130)
 
     if covariance_datasets is not None:
-        mean_for_slicing = _prepare_mean_estimate_for_slicing(
-            mean_estimate, mean_estimate_raw, volume_shape, disc_type_mean
-        )
+        # The mean the images of each fold are compared with: the regularized mean reconstructed
+        # without the fold when the caller gives one (crossfit_means in the docstring).
+        if crossfit_means is None:
+            fold_means_for_slicing = [
+                _prepare_mean_estimate_for_slicing(mean_estimate, mean_estimate_raw, volume_shape, disc_type_mean)
+            ] * len(folds)
+        else:
+            fold_means_for_slicing = [
+                _prepare_mean_estimate_for_slicing(fold_mean, fold_mean, volume_shape, disc_type_mean)
+                for fold_mean in crossfit_means
+            ]
         contrast_kwargs = dict(
             contrast_mode=_contrast_mode,
             contrast_grid=jnp.array(contrast_grid) if contrast_grid is not None else None,
@@ -2936,7 +2963,7 @@ def EM(
         # fitted without fold k.
         W, posterior_loadings, fold_loadings, crossfit_info = _crossfit_latent_model(
             list(zip(covariance_datasets, loadings_without_fold)),
-            mean_for_slicing,
+            fold_means_for_slicing,
             W,
             volume_shape,
             batch_size,
@@ -2985,7 +3012,7 @@ def EM(
             parts.append(
                 _latent_posteriors(
                     dataset,
-                    mean_for_slicing,
+                    fold_means_for_slicing[k],
                     loadings,
                     batch_size,
                     disc_type_mean=disc_type_mean,
@@ -3006,7 +3033,7 @@ def EM(
                     _posteriors_from_statistics(
                         _latent_statistics(
                             dataset,
-                            mean_for_slicing,
+                            fold_means_for_slicing[k],
                             loadings,
                             batch_size,
                             disc_type_mean=disc_type_mean,

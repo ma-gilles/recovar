@@ -55,6 +55,25 @@ NVTX_DOMAIN_HOMO = "homogeneous"
 
 
 @nvtx.annotate("get_mean_conformation_relion", color="blue", domain=NVTX_DOMAIN_HOMO)
+def get_regularized_mean_of_images(dataset, batch_size, noise_variance, mean_prior, upsampling_factor=2):
+    """Regularized mean of the images of ``dataset`` under a given spectral prior.
+
+    The reconstruction that :func:`get_mean_conformation_relion` makes of each half-set
+    (``corrected0reg``, ``corrected1reg``), for any set of images: ``mean_prior`` is the prior
+    that function returns, ``noise_variance`` the one it was called with.
+    """
+    from recovar.reconstruction import relion_functions
+
+    ft_ctf, ft_y = relion_functions.relion_style_triangular_kernel(
+        dataset, noise_variance.astype(np.float32), batch_size, upsampling_factor=upsampling_factor
+    )
+    return np.array(
+        relion_functions.post_process_from_filter_v2(
+            ft_ctf, ft_y, dataset.volume_shape, upsampling_factor, tau=mean_prior
+        )
+    )
+
+
 def get_mean_conformation_relion(
     dataset,
     batch_size,

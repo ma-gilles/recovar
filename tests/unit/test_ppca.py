@@ -1642,7 +1642,9 @@ def _crossfit_em_fixture(monkeypatch, n_images=10):
         )
 
     def fake_posteriors(dataset, _mean, W_half, *_args, **kwargs):
-        seen["posteriors"].append({"images": dataset.indices, "loadings": np.asarray(W_half), "kwargs": kwargs})
+        seen["posteriors"].append(
+            {"images": dataset.indices, "loadings": np.asarray(W_half), "kwargs": kwargs, "mean": _mean}
+        )
         n = dataset.indices.size
         return ppca_impl.LatentPosteriors(
             mean=np.tile(np.array([[-1.0, 0.5]], dtype=np.float32), (n, 1)),
@@ -1655,7 +1657,7 @@ def _crossfit_em_fixture(monkeypatch, n_images=10):
     B_crossfit = np.array([[9.0, 1.0], [1.0, 4.0]])
 
     def fake_statistics(dataset, _mean, U_half, *_args, **_kwargs):
-        seen["statistics"].append({"images": dataset.indices, "loadings": np.asarray(U_half)})
+        seen["statistics"].append({"images": dataset.indices, "loadings": np.asarray(U_half), "mean": _mean})
         return {"H": np.zeros((dataset.indices.size, q, q))}
 
     def fake_fit(stats, B_init, **kwargs):
@@ -1830,6 +1832,59 @@ def test_em_crossfit_with_more_folds_scores_each_image_without_its_fold(monkeypa
     em_order = np.concatenate([np.arange(0, n_images, 2), np.arange(1, n_images, 2)])
     np.testing.assert_allclose(posterior_info["mean_c"], 0.75 + 0.01 * em_order, rtol=1e-6)
     assert posterior_info["crossfit"]["subspace_cosines"].shape == (3, 2)
+
+
+@pytest.mark.parametrize("n_folds", [2, 3])
+def test_em_crossfit_compares_each_fold_with_the_mean_given_for_it(monkeypatch, n_folds):
+    n_images = 12
+    ppca_impl, dataset, W_initial, _W_step, _B, seen = _crossfit_em_fixture(monkeypatch, n_images=n_images)
+    fit_mean = np.zeros(64, dtype=np.complex64)
+    fold_means = [np.full(64, 1.0 + k, dtype=np.complex64) for k in range(n_folds)]
+
+    def run(**arguments):
+        seen["statistics"].clear()
+        seen["posteriors"].clear()
+        seen["steps"].clear()
+        *_, posterior_info = ppca_impl.EM(
+            dataset,
+            fit_mean,
+            W_initial,
+            np.ones((64, 2), dtype=np.float32),
+            EM_iter=1,
+            return_posterior_info=True,
+            crossfit_images=np.arange(n_images),
+            crossfit_folds=n_folds,
+            **arguments,
+        )
+        return posterior_info["crossfit"]["fold_of_image"]
+
+    # Without crossfit_means every fold is compared with the mean of the fit.
+    run()
+    for call in (*seen["statistics"], *seen["posteriors"]):
+        assert call["mean"] is fit_mean
+
+    # With them, the statistics and the posteriors of fold k use mean k; the fits do not change.
+    steps_before = [[indices.copy() for indices in step] for step in seen["steps"]]
+    fold_of_image = run(crossfit_means=fold_means)
+    assert len(seen["statistics"]) == n_folds and len(seen["posteriors"]) == n_folds
+    for k in range(n_folds):
+        for call in (seen["statistics"][k], seen["posteriors"][k]):
+            np.testing.assert_array_equal(call["images"], np.where(fold_of_image == k)[0])
+            assert call["mean"] is fold_means[k]
+    assert len(seen["steps"]) == len(steps_before)
+    for step, before in zip(seen["steps"], steps_before):
+        for indices, indices_before in zip(step, before):
+            np.testing.assert_array_equal(indices, indices_before)
+
+
+def test_em_refuses_crossfit_means_that_do_not_match_the_folds(monkeypatch):
+    ppca_impl, dataset, W_initial, _W_step, _B, _seen = _crossfit_em_fixture(monkeypatch)
+    arguments = (dataset, np.zeros(64, dtype=np.complex64), W_initial, np.ones((64, 2), dtype=np.float32))
+    means = [np.zeros(64, dtype=np.complex64)] * 3
+    with pytest.raises(ValueError, match="3 means for 2 folds"):
+        ppca_impl.EM(*arguments, EM_iter=1, crossfit_images=np.arange(10), crossfit_means=means)
+    with pytest.raises(ValueError, match="crossfit_means needs crossfit_images"):
+        ppca_impl.EM(*arguments, EM_iter=1, crossfit_means=means[:2])
 
 
 def test_em_crossfit_refuses_fewer_than_two_folds_or_more_folds_than_particles(monkeypatch):
