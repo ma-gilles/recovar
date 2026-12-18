@@ -1860,6 +1860,21 @@ def _latent_statistics(dataset, mean_for_slicing, U_half, batch_size, *, disc_ty
     return summed
 
 
+@jax.jit
+def _gaussian_latent_moments(rotated_H, rotated):
+    """``mean_i E[z z^T | y_i]`` and the log-likelihood (up to a constant) for ``z ~ N(0, I)``.
+
+    Per image the posterior precision is ``I + rotated_H`` and the linear term ``rotated``.
+    """
+    q = rotated_H.shape[-1]
+    precision = jnp.eye(q, dtype=rotated_H.dtype)[None] + rotated_H
+    covariance = jnp.linalg.inv(precision)
+    mean = jnp.einsum("nij,nj->ni", covariance, rotated)
+    second_moment = jnp.mean(covariance, axis=0) + jnp.einsum("ni,nj->ij", mean, mean) / rotated.shape[0]
+    log_likelihood = 0.5 * (jnp.sum(rotated * mean) - jnp.sum(jnp.linalg.slogdet(precision)[1]))
+    return second_moment, log_likelihood
+
+
 def _fit_latent_covariance(
     stats,
     B_init,
@@ -1972,17 +1987,19 @@ def _fit_latent_covariance(
         # Coordinates z = L z' in which the prior of z' is the identity.
         L = np.linalg.cholesky(B)
         s2_new = s2
-        rotated_H = np.matmul(np.matmul(L.T, H), L) / noise_scale
+        # L^T H L of every image as two products over all images at once (a product per image is
+        # several times slower); the sums over images are taken on the device.
+        H_L = (H.reshape(-1, q) @ L).reshape(n_images, q, q)
+        rotated_H = (H_L.transpose(0, 2, 1).reshape(-1, q) @ L).reshape(n_images, q, q).transpose(0, 2, 1)
+        rotated_H = jnp.asarray(rotated_H / noise_scale, dtype=jnp.float64)
         if not with_contrast:
-            precision = np.eye(q)[None] + rotated_H
-            rotated = linear @ L / noise_scale
-            covariance = np.linalg.inv(precision)
-            mean = np.einsum("nij,nj->ni", covariance, rotated)
-            second_moment = np.mean(covariance + mean[:, :, None] * mean[:, None, :], axis=0)
-            log_likelihood = 0.5 * float(np.sum(rotated * mean) - np.sum(np.linalg.slogdet(precision)[1]))
+            second_moment, log_likelihood = _gaussian_latent_moments(
+                rotated_H, jnp.asarray(linear @ L / noise_scale, dtype=jnp.float64)
+            )
+            second_moment, log_likelihood = np.asarray(second_moment, dtype=np.float64), float(log_likelihood)
         else:
             result = contrast_posterior.solve_latent_posterior(
-                H=jnp.asarray(rotated_H, dtype=jnp.float64),
+                H=rotated_H,
                 g=jnp.asarray(g @ L / noise_scale, dtype=jnp.float64),
                 h=jnp.asarray(h @ L / noise_scale, dtype=jnp.float64),
                 lambdas=jnp.ones(q, dtype=jnp.float64),
@@ -1993,16 +2010,16 @@ def _fit_latent_covariance(
                 contrast_variance=s2,
                 **{name: jnp.asarray(value / noise_scale, dtype=jnp.float64) for name, value in scalars.items()},
             )
-            second_moment = np.mean(np.asarray(result.second_moment_z, dtype=np.float64), axis=0)
+            second_moment = np.asarray(jnp.mean(result.second_moment_z, axis=0), dtype=np.float64)
             log_likelihood = None
             if result.marginal_ll is not None:
-                log_likelihood = float(np.sum(np.asarray(result.marginal_ll, dtype=np.float64)))
+                log_likelihood = float(jnp.sum(result.marginal_ll))
                 if np.isfinite(s2):
                     # The solver leaves out the normalisation of the contrast prior N(mean, s2).
                     log_likelihood -= 0.5 * H.shape[0] * np.log(s2)
             if learn_contrast_prior:
-                mean_c = float(np.mean(np.asarray(result.mean_c, dtype=np.float64)))
-                second_c = float(np.mean(np.asarray(result.second_moment_c, dtype=np.float64)))
+                mean_c = float(jnp.mean(result.mean_c))
+                second_c = float(jnp.mean(result.second_moment_c))
                 s2_new = max(second_c - 2.0 * mean_c + 1.0, 1e-4)
         B_new = L @ second_moment @ L.T
         if same_block is not None:
