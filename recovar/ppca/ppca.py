@@ -1563,6 +1563,8 @@ class LatentCovarianceFit(NamedTuple):
     contrast_variance: float
     log_likelihood: float
     noise_scale: float = 1.0
+    # False when the last stage of the fit stopped at its limit of EM steps.
+    converged: bool = True
 
 
 def _dataset_of_images(dataset, local_image_indices):
@@ -1875,7 +1877,7 @@ def _fit_latent_covariance(
     learn_contrast_prior=False,
     learn_noise_scale=False,
     block_assignment=None,
-    max_iters=1000,
+    max_iters=5000,
     rtol=1e-6,
 ):
     """Maximum-likelihood latent covariance ``B`` for fixed loadings, by EM on ``B`` alone.
@@ -1916,6 +1918,13 @@ def _fit_latent_covariance(
     decreases and the fixed points are those of EM. A profiled contrast has no marginal likelihood
     to check, so that mode takes plain EM steps. ``n_iterations`` counts EM steps; the fit stops
     when one EM step changes ``B`` (relative Frobenius norm) and ``log tau`` by less than ``rtol``.
+
+    Each stage takes at most ``max_iters`` EM steps. The variance of a component that the images
+    do not support goes to zero, and EM approaches a zero variance slowly (its steps fall like
+    one over their number, which the extrapolation shortens by a constant factor only): 100,000
+    single-particle images without a mask at noise 10 took 1,800 and 1,400 steps for the two
+    stages. A stage that reaches the limit is reported with a warning and ``converged=False``;
+    what is left to move is then the variance of the weakest components, which is over-stated.
 
     Returns a :class:`LatentCovarianceFit`.
     """
@@ -2066,10 +2075,12 @@ def _fit_latent_covariance(
     def fit_covariance(B, s2, noise_scale, update_noise_scale):
         """EM from ``(B, s2, noise_scale)`` to a fixed point; the scale moves only with ``update_noise_scale``.
 
-        Returns ``(B, s2, noise_scale, log-likelihood at an earlier iterate, number of EM steps)``.
+        Returns ``(B, s2, noise_scale, log-likelihood at an earlier iterate, number of EM steps,
+        change of the last EM step)``; the fit converged if that change is below ``rtol``.
         """
         log_likelihood = None
         n_iterations = 0
+        change = np.inf
         while n_iterations < max_iters:
             B1, s2_1, tau_1, log_likelihood = em_step(B, s2, noise_scale, update_noise_scale)
             n_iterations += 1
@@ -2103,29 +2114,39 @@ def _fit_latent_covariance(
                         B, s2, noise_scale, log_likelihood, accepted = B3, s2_3, tau_3, log_likelihood_try, True
             if not accepted:
                 B, s2, noise_scale = B2, s2_2, tau_2
-        return B, s2, noise_scale, log_likelihood, n_iterations
+        return B, s2, noise_scale, log_likelihood, n_iterations, change
 
     B = np.array(B_init, dtype=np.float64)
     B = 0.5 * (B + B.T) + 1e-12 * np.trace(B) / q * np.eye(q)
     # The fit without a scale first: where its EM step of tau stays at the bound, it is the
     # constrained maximum and is returned as it is.
-    B, s2, noise_scale, log_likelihood, n_iterations = fit_covariance(B, float(contrast_variance), 1.0, False)
+    B, s2, noise_scale, log_likelihood, n_iterations, change = fit_covariance(B, float(contrast_variance), 1.0, False)
     if learn_noise_scale:
         _, _, tau_next, log_likelihood = em_step(B, s2, noise_scale, True)
         n_iterations += 1
         if tau_next > 1.0:
-            B, s2, noise_scale, _, n_steps = fit_covariance(B, s2, noise_scale, True)
+            B, s2, noise_scale, _, n_steps, change = fit_covariance(B, s2, noise_scale, True)
             # The likelihood of the statistic at the returned fit.
             log_likelihood = em_step(B, s2, noise_scale, True)[3]
             n_iterations += n_steps + 1
         if not with_contrast:
             log_likelihood -= 0.5 * linear_norm
+    converged = bool(change < rtol)
+    if not converged:
+        logger.warning(
+            "latent covariance fit: stopped at the limit of %d EM steps per stage with a relative step of %.1e "
+            "(tolerance %.1e); the variances of the weakest components are over-stated",
+            max_iters,
+            change,
+            rtol,
+        )
     return LatentCovarianceFit(
         B=B,
         n_iterations=n_iterations,
         contrast_variance=s2 if with_contrast else float("nan"),
         log_likelihood=float("nan") if log_likelihood is None else log_likelihood,
         noise_scale=noise_scale,
+        converged=converged,
     )
 
 
@@ -2215,7 +2236,7 @@ def _crossfit_latent_model(
     contrast_mean=1.0,
     contrast_variance=np.inf,
     learn_noise_scale=False,
-    max_iters=1000,
+    max_iters=5000,
 ):
     """Latent covariance and contrast prior from images whose loadings did not see them.
 
@@ -2294,6 +2315,7 @@ def _crossfit_latent_model(
     info = {
         "n_images": int(stats["H"].shape[0]),
         "n_iterations": int(fit.n_iterations),
+        "converged": bool(fit.converged),
         "s_fit": np.asarray(s_fit, dtype=np.float64),
         "s_refit": s_refit,
         "contrast_variance": float(fit.contrast_variance) if contrast_mode != "none" else None,
@@ -3164,11 +3186,12 @@ def EM(
                 float(np.std(posterior_info["particles"]["mean_c"])),
             )
         logger.info(
-            "cross-fit: latent covariance from %d images in %d EM steps, eigenvalue sum %.3e (fit) -> %.3e; "
+            "cross-fit: latent covariance from %d images in %d EM steps%s, eigenvalue sum %.3e (fit) -> %.3e; "
             "smallest cosine between the spans of the loadings without a fold and of all images %.3f; "
             "contrast prior std %s; mean contrast %.4f; noise scale of the latent statistic %.3f",
             crossfit_info["n_images"],
             crossfit_info["n_iterations"],
+            "" if crossfit_info["converged"] else " (limit reached, not converged)",
             float(np.sum(crossfit_info["s_fit"])),
             float(np.sum(crossfit_info["s_refit"])),
             float(np.min(crossfit_info["subspace_cosines"])),

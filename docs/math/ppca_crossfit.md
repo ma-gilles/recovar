@@ -182,6 +182,18 @@ likelihood is not below that of the first of the two steps. The likelihood never
 decreases and the fixed points are those of EM. The steps run in double precision: in
 single precision their changes stall near the stopping threshold of $10^{-6}$.
 
+The fit stops when one EM step changes $B$ (relative Frobenius norm) and $\log\tau$ by less
+than $10^{-6}$, or after 5,000 EM steps per stage (`max_iters`). The limit matters for one
+kind of data: a component that the images do not support has maximum-likelihood variance
+zero, and EM approaches a zero variance with steps that fall like one over their number,
+which the extrapolation shortens by a constant factor only. On 100,000 single-particle
+images without a mask at noise 10 the two stages took 1,800 and 1,400 steps. A stage that
+reaches the limit is reported (a warning, `converged=False` in `LatentCovarianceFit` and in
+the cross-fit summary); what is left to move then is the variance of the weakest components,
+which is over-stated. With the earlier limit of 1,000 steps that fit stopped with the four
+largest eigenvalues within 0.5% of their final values, the next five 5 to 18% above them,
+and posterior coordinates that differed by 0.2% in all.
+
 The loadings become $W = (U R)\,\mathrm{diag}(\sqrt{\hat s})$ with
 $\hat B = R\,\mathrm{diag}(\hat s)\,R^T$; an image of half-set $k$ is scored with
 $P_{-k} W = (P_{-k} U R)\,\mathrm{diag}(\sqrt{\hat s})$.

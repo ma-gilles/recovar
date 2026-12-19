@@ -1275,12 +1275,43 @@ def test_fit_latent_covariance_recovers_the_covariance_and_increases_the_likelih
     assert np.all(np.diff(likelihoods) > 0)
 
     fit = ppca_impl._fit_latent_covariance(stats, B_start)
-    assert fit.n_iterations < 1000
+    assert fit.n_iterations < 1000 and fit.converged
     assert np.isnan(fit.contrast_variance)
     np.testing.assert_allclose(fit.B, B_true, rtol=0.1, atol=0.1)
     # The start does not matter.
     other = ppca_impl._fit_latent_covariance(stats, 30.0 * np.eye(q))
     np.testing.assert_allclose(other.B, fit.B, rtol=1e-3, atol=1e-3)
+
+
+def test_fit_latent_covariance_reports_a_fit_that_stops_at_its_step_limit(caplog):
+    """A fit cut off by ``max_iters`` says so: a warning and ``converged=False``, never a silent result."""
+    import logging
+
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(0)
+    q = 3
+    factor = rng.normal(size=(q, q))
+    stats = _simulated_latent_statistics(rng, 2000, factor @ factor.T + np.eye(q))
+    B_start = 0.1 * np.eye(q)
+
+    with caplog.at_level(logging.WARNING, logger=ppca_impl.logger.name):
+        cut_off = ppca_impl._fit_latent_covariance(stats, B_start, max_iters=3)
+    assert cut_off.n_iterations == 3 and not cut_off.converged
+    assert "limit of 3 EM steps" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=ppca_impl.logger.name):
+        fit = ppca_impl._fit_latent_covariance(stats, B_start)
+    assert fit.converged and fit.n_iterations < 5000
+    assert "limit of" not in caplog.text
+
+    # With a noise scale the two stages each have the limit, and the last one decides.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=ppca_impl.logger.name):
+        scaled = ppca_impl._fit_latent_covariance(stats, B_start, learn_noise_scale=True, max_iters=3)
+    assert not scaled.converged
+    assert "limit of 3 EM steps" in caplog.text
 
 
 def test_fit_latent_covariance_reaches_the_fixed_point_of_plain_em_in_fewer_steps():
