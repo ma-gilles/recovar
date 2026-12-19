@@ -191,8 +191,20 @@ images without a mask at noise 10 the two stages took 1,800 and 1,400 steps. A s
 reaches the limit is reported (a warning, `converged=False` in `LatentCovarianceFit` and in
 the cross-fit summary); what is left to move then is the variance of the weakest components,
 which is over-stated. With the earlier limit of 1,000 steps that fit stopped with the four
-largest eigenvalues within 0.5% of their final values, the next five 5 to 18% above them,
-and posterior coordinates that differed by 0.2% in all.
+largest eigenvalues within 0.5% of their values at the tolerance, the next five 5 to 18%
+above them, and posterior coordinates that differed by 0.2% in all.
+
+The tolerance is on the step, not on the distance to the maximum, and for a component
+without support the two differ: continued to 13,000 steps per stage (tolerance $10^{-9}$,
+not reached), the same fit lowered the variances of components 7 to 9 by a further factor
+of 4 to 5, still falling, for a gain of 6 in log-likelihood, while components 1 to 3 moved
+by 0.2% or less, component 4 by 1.5% and components 5 and 6 by 15%. The reported variance of a component that the images do
+not support is therefore an upper bound that depends on where the EM stopped; its
+posterior coordinates are shrunk to nearly zero either way (posterior-mean variance under
+0.4% of the prior variance for those three components). An extrapolation in the logarithm
+of $B$, where every component's relative change counts equally, was tried and did not
+help: one step length for all components amplifies the rounding noise of the converged
+ones, and its trials are rejected.
 
 The loadings become $W = (U R)\,\mathrm{diag}(\sqrt{\hat s})$ with
 $\hat B = R\,\mathrm{diag}(\hat s)\,R^T$; an image of half-set $k$ is scored with
