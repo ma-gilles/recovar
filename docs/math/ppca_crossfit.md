@@ -491,3 +491,29 @@ under "Posteriors and embedding" (`fold_of_image` gives the fold of each image).
   about $K + 1$ times with $K > 2$.
 - The noise update (`update_noise`) and the in-sample refinements (`refitb_every`,
   `projcov_every`) are refused together with cross-fitting.
+- **Contrast against a component shaped like the mean.** In $y = c\,A(\mu + U z)$ a
+  component whose projection resembles that of the mean changes the image almost as the
+  contrast does, so the split of that variance between the contrast prior $s^2$ and the
+  latent covariance $B$ is nearly flat in the likelihood, and nothing in the model keeps
+  the components orthogonal to the mean (the covariance estimator removes the mean from
+  its components). With a tight mask the fit gives part of the contrast to such a
+  component. Measured on the statistics of one fit (IgG-1D, 100,000 images, noise 10,
+  mask from the half-maps, simulated contrast of standard deviation 0.30): the fitted
+  standard deviation is 0.237, the component whose projection has cosine 0.75 with that
+  of the mean gets 2.2 times the variance it has when the true contrasts are given, and
+  the posterior-mean contrasts are too narrow (slope of the truth on them 1.58). Fixing
+  $s$ at 0.30 lowers the log-likelihood by 575, so this is the maximum of the model and
+  not a failure of the optimiser. Their correlation with the truth (0.70) is the same
+  with either split. Fitted standard deviations: 0.29 to 0.32 without a mask, 0.19 to
+  0.28 with one.
+
+  Two contributions were separated. A latent that is far from Gaussian lowers $s^2$,
+  because with a Gaussian latent the contrast is also read from the tails of the
+  coordinates of strong components: statistics simulated from the model with the same
+  per-image geometry give 0.292 with a Gaussian latent and 0.277 with a uniform one. And
+  the regularized mean a fold is compared with lacks something the components hold: the
+  mean of the coordinate along that component is 0.58 of its standard deviation in both
+  folds. A mean of the coordinates per fold, estimated with $B$, raises the
+  log-likelihood by 1,860 and moves the fitted standard deviation to 0.243 only (slope
+  1.47) after eight alternations of the fit of $B$ with the step of the means, which
+  were still moving by 0.02 standard deviations per step. It is not part of the fit.
