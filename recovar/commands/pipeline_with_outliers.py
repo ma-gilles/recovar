@@ -128,6 +128,19 @@ def _use_junk_detection_for_round(args, round_number):
     return bool(args.use_junk_detection and (round_number == 1 or getattr(args, "junk_detection_every_round", False)))
 
 
+def _keep_per_image_contrast_for_tilt_outliers(args):
+    """Estimate one contrast per tilt image in the outlier rounds unless the user chose otherwise.
+
+    The pipeline shares the contrast across the tilt images of a particle by default. Outlier
+    removal finds bad tilt images by their own contrast, and a contrast shared by the particle
+    cannot single out one of its tilt images. Returns True when it changed the setting.
+    """
+    if not getattr(args, "tilt_series", False) or getattr(args, "shared_contrast_across_tilts", None) is not None:
+        return False
+    args.shared_contrast_across_tilts = False
+    return True
+
+
 def _run_pipeline_with_outlier_removal_impl(args):
     # Ensure the output directory exists
     output.mkdir_safe(args.outdir)
@@ -151,6 +164,12 @@ def _run_pipeline_with_outlier_removal_impl(args):
         logger.error("Please specify --zdim")
         sys.exit(1)
     zdim = zdim_list[-1]  # Use the last zdim for outlier detection
+
+    if _keep_per_image_contrast_for_tilt_outliers(args):
+        logger.info(
+            "Tilt series: the outlier rounds estimate one contrast per tilt image "
+            "(--shared_contrast_across_tilts shares it across the tilt images of a particle)"
+        )
 
     # Initialize indices (start with None to include all particles)
     # Outlier detection always saves original-file image and particle ids.

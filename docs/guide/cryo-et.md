@@ -76,6 +76,9 @@ With `--correct-contrast`, the contrast (amplitude scale) of a particle is one n
 images, and the latent coordinates are always one per particle. `--no-shared_contrast_across_tilts` estimates a
 separate contrast for each tilt image instead.
 
+`pipeline_with_outliers` is the exception: its rounds estimate one contrast per tilt image unless
+`--shared_contrast_across_tilts` is given, because a bad tilt image is found by its own contrast.
+
 ### CTF models
 
 | Model | Description |
