@@ -747,6 +747,14 @@ def main():
         "baselines of this test are runs of the covariance estimator of the published code.",
     )
     parser.add_argument(
+        "--shared-contrast-across-tilts",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Tilt series: one contrast per particle, shared by its tilt images, the pipeline's default. Off by "
+        "default here: the quality baselines of this test are runs with one contrast per tilt image, as in the "
+        "published code.",
+    )
+    parser.add_argument(
         "--generate-pdb-volumes",
         action="store_true",
         help="Generate test volumes from PDB 5nrl (spliceosome) with rigid-body motion "
@@ -984,6 +992,9 @@ def main():
     if args.new_noise_est:
         cmd.append("--new-noise-est")
     cmd.append("--use-ppca" if getattr(args, "use_ppca", False) else "--no-use-ppca")
+    if args.tomo_tilts > 0:
+        shared = getattr(args, "shared_contrast_across_tilts", False)
+        cmd.append("--shared_contrast_across_tilts" if shared else "--no-shared_contrast_across_tilts")
 
     pipeline_parser = pipeline.add_args(argparse.ArgumentParser())
     pipeline_args = pipeline_parser.parse_args(cmd)
