@@ -586,46 +586,50 @@ def add_args(parser: argparse.ArgumentParser):
         "--ppca-fit-mean",
         dest="ppca_fit_mean",
         choices=("halfsets", "otherhalf"),
-        default="halfsets",
+        default=None,
         help=(
-            "Mean the E-step of the PPCA fit compares the images with. halfsets (default): the average of the two "
+            "Mean the E-step of the PPCA fit compares the images with. halfsets: the average of the two "
             "unregularized half-set reconstructions, which holds the noise of every image. otherhalf: the images of "
             "each half-set are compared with the regularized mean of the other half-set, which holds none of their "
-            "noise. The M-step subtracts the half-set average in both cases."
+            "noise. The M-step subtracts the half-set average in both cases. Default: otherhalf with "
+            "--ppca-tilt-latent particle, halfsets otherwise."
         ),
     )
     adv.add_argument(
         "--ppca-prior-mean",
         dest="ppca_prior_mean",
         choices=("fit", "spectrum"),
-        default="fit",
+        default=None,
         help=(
             "Where the initial prior of the PPCA components takes its variance in shells with no reliable direct "
-            "estimate: a multiple of the shell power of the mean. fit (default): the power of the mean of the fit, "
+            "estimate: a multiple of the shell power of the mean. fit: the power of the mean of the fit, "
             "which there is its reconstruction noise. spectrum: the signal spectrum estimated for the regularization "
-            "of the mean (from the half-set FSC), with the direct estimate taken around the regularized mean."
+            "of the mean (from the half-set FSC), with the direct estimate taken around the regularized mean. "
+            "Default: spectrum with --ppca-tilt-latent particle, fit otherwise."
         ),
     )
     adv.add_argument(
         "--ppca-tilt-latent",
         dest="ppca_tilt_latent",
         choices=("image", "particle"),
-        default="image",
+        default=None,
         help=(
             "Tilt series, PPCA fit of the components: 'image' treats every tilt image as an independent sample; "
             "'particle' gives the tilt images of a particle one latent variable and one contrast. The embedding "
-            "is per particle in both cases. Default image."
+            "is per particle in both cases. Default: particle for tilt series fitted with "
+            "--ppca-loading-uncertainty (the PPCA default), image otherwise."
         ),
     )
     adv.add_argument(
         "--ppca-pc-prior-update",
         dest="ppca_pc_prior_update",
         choices=("em", "mackay"),
-        default="em",
+        default=None,
         help=(
-            "Update of the per-component prior of --ppca-pc-prior ml after each M-step. 'em' (default): "
+            "Update of the per-component prior of --ppca-pc-prior ml after each M-step. 'em': "
             "the posterior second moment of the loadings. 'mackay': MacKay's update, with the same fixed "
-            "points, which converges in far fewer iterations in shells and components with little signal."
+            "points, which converges in far fewer iterations in shells and components with little signal. "
+            "Default: mackay with --ppca-tilt-latent particle, em otherwise."
         ),
     )
     adv.add_argument(
@@ -1150,6 +1154,32 @@ def _resolve_ppca_contrast_grid(contrast_mode):
     return np.asarray(nodes, dtype=np.float32), np.asarray(weights, dtype=np.float32)
 
 
+def _resolve_ppca_fit_options(args, tilt_series):
+    """Set the options of the PPCA fit that were left unset, from the kind of data.
+
+    Tilt series fitted with the variational E-step: one latent and one contrast per particle in
+    the fit (``--ppca-tilt-latent particle``), the model of the data. That fit needs the other
+    half-set's mean in the E-step, the initial prior from the signal spectrum of the mean and
+    MacKay's update of the per-component prior (docs/math/contrast_in_ppca_em.md, "Tilt series"),
+    which are then the defaults. Single particles, and tilt series without the variational E-step,
+    keep one latent per image, the half-set average, the prior around the mean of the fit and the
+    EM update. Returns ``args``.
+    """
+    if getattr(args, "ppca_tilt_latent", None) is None:
+        per_particle = tilt_series and bool(getattr(args, "ppca_loading_uncertainty", False))
+        args.ppca_tilt_latent = "particle" if per_particle else "image"
+    per_particle = args.ppca_tilt_latent == "particle"
+    if getattr(args, "ppca_fit_mean", None) is None:
+        args.ppca_fit_mean = "otherhalf" if per_particle else "halfsets"
+    if getattr(args, "ppca_prior_mean", None) is None:
+        args.ppca_prior_mean = "spectrum" if per_particle else "fit"
+    if getattr(args, "ppca_pc_prior_update", None) is None:
+        # MacKay's update is one of the per-component prior.
+        learned_prior = str(getattr(args, "ppca_pc_prior", "shared")) == "ml"
+        args.ppca_pc_prior_update = "mackay" if per_particle and learned_prior else "em"
+    return args
+
+
 def _resolve_ppca_zdim(args):
     """Return the single latent dimension used by the direct PPCA pipeline path."""
     basis_size = int(getattr(args, "ppca_zdim", 10))
@@ -1510,6 +1540,7 @@ def _run_ppca_refinement(
     # contrast); see recovar.ppca.ppca._e_step_half_inner. Refinements that rebuild the latent
     # spectrum image by image have no such grouping.
     tilt_series = bool(getattr(dataset, "tilt_series_flag", False) or getattr(args, "tilt_series", False))
+    _resolve_ppca_fit_options(args, tilt_series)
     if tilt_series and (
         int(getattr(args, "ppca_refitb_every", 0)) > 0
         or int(getattr(args, "ppca_projcov_every", 0)) > 0
@@ -1618,15 +1649,11 @@ def _run_ppca_refinement(
             else None
         )
         # E-step of the fit: the images of half-set k compared with the regularized mean of the other half-set.
-        other_half_means = (
-            [means.corrected1reg, means.corrected0reg]
-            if str(getattr(args, "ppca_fit_mean", "halfsets")) == "otherhalf"
-            else None
-        )
+        other_half_means = [means.corrected1reg, means.corrected0reg] if args.ppca_fit_mean == "otherhalf" else None
         # Initial prior of the components from the signal spectrum of the mean: the direct estimate
         # around the regularized mean, the other shells from the signal power per Fourier voxel.
         prior_mean, prior_mean_power = None, None
-        if str(getattr(args, "ppca_prior_mean", "fit")) == "spectrum":
+        if args.ppca_prior_mean == "spectrum":
             prior_mean = ((np.asarray(means.corrected0reg) + np.asarray(means.corrected1reg)) / 2).astype(
                 np.asarray(means.combined).dtype
             )
@@ -1668,7 +1695,7 @@ def _run_ppca_refinement(
             logger.info(
                 "PPCA initial prior of the components (%s): variance at shell 10 / last shell %.3g / %.3g, "
                 "last reliable shell %s",
-                str(getattr(args, "ppca_prior_mean", "fit")),
+                args.ppca_prior_mean,
                 float(prior_shells[min(10, len(prior_shells) - 1)]),
                 float(prior_shells[-1]),
                 prior_info.get("last_reliable_shell"),
@@ -1707,9 +1734,9 @@ def _run_ppca_refinement(
             loading_uncertainty=bool(getattr(args, "ppca_loading_uncertainty", False)),
             pc_prior=str(getattr(args, "ppca_pc_prior", "shared")),
             pc_prior_start=int(getattr(args, "ppca_pc_prior_start", 4)),
-            tilt_latent=str(getattr(args, "ppca_tilt_latent", "image")),
+            tilt_latent=args.ppca_tilt_latent,
             contrast_scales=str(getattr(args, "ppca_fit_contrast", None) or "particle"),
-            pc_prior_update=str(getattr(args, "ppca_pc_prior_update", "em")),
+            pc_prior_update=args.ppca_pc_prior_update,
             crossfit_images=(
                 _select_ppca_crossfit_images(fit_dataset, n_crossfit_covariance_images) if crossfit else None
             ),
@@ -2473,11 +2500,11 @@ def standard_recovar_pipeline(args):
                 "ppca_crossfit": ppca_result["crossfit"],
                 "ppca_pc_prior": str(getattr(args, "ppca_pc_prior", "shared")),
                 "ppca_pc_prior_start": int(getattr(args, "ppca_pc_prior_start", 4)),
-                "ppca_tilt_latent": str(getattr(args, "ppca_tilt_latent", "image")),
+                "ppca_tilt_latent": str(getattr(args, "ppca_tilt_latent", None)),
                 "ppca_fit_contrast": str(getattr(args, "ppca_fit_contrast", None) or "particle"),
-                "ppca_pc_prior_update": str(getattr(args, "ppca_pc_prior_update", "em")),
-                "ppca_fit_mean": str(getattr(args, "ppca_fit_mean", "halfsets")),
-                "ppca_prior_mean": str(getattr(args, "ppca_prior_mean", "fit")),
+                "ppca_pc_prior_update": str(getattr(args, "ppca_pc_prior_update", None)),
+                "ppca_fit_mean": str(getattr(args, "ppca_fit_mean", None)),
+                "ppca_prior_mean": str(getattr(args, "ppca_prior_mean", None)),
                 "embedding_source": ppca_result["embedding_source"],
             }
         else:

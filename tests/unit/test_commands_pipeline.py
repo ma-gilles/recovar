@@ -1101,6 +1101,37 @@ def test_run_ppca_refinement_ignores_zero_frequency_in_the_fit_not_in_the_prior(
     np.testing.assert_allclose(seen["em"], [2.0e16, 3.0])
 
 
+def test_ppca_fit_options_follow_the_kind_of_data():
+    """Tilt series with the variational E-step: one latent per particle and the three settings that
+    fit needs. Everything else keeps the per-image fit; a given option is never replaced."""
+
+    def resolved(tilt_series, **given):
+        args = pipeline_cmd._resolve_ppca_fit_options(SimpleNamespace(**given), tilt_series)
+        return (args.ppca_tilt_latent, args.ppca_fit_mean, args.ppca_prior_mean, args.ppca_pc_prior_update)
+
+    per_image = ("image", "halfsets", "fit", "em")
+    assert resolved(False, ppca_loading_uncertainty=True, ppca_pc_prior="ml") == per_image
+    assert resolved(True, ppca_loading_uncertainty=False) == per_image
+    assert resolved(True, ppca_loading_uncertainty=True, ppca_pc_prior="ml") == (
+        "particle",
+        "otherhalf",
+        "spectrum",
+        "mackay",
+    )
+    # MacKay's update belongs to the per-component prior.
+    assert resolved(True, ppca_loading_uncertainty=True, ppca_pc_prior="shared")[3] == "em"
+    assert resolved(True, ppca_loading_uncertainty=True, ppca_pc_prior="ml", ppca_tilt_latent="image") == per_image
+    assert resolved(False, ppca_tilt_latent="particle", ppca_pc_prior="ml") == (
+        "particle",
+        "otherhalf",
+        "spectrum",
+        "mackay",
+    )
+    assert resolved(
+        True, ppca_loading_uncertainty=True, ppca_pc_prior="ml", ppca_fit_mean="halfsets", ppca_pc_prior_update="em"
+    ) == ("particle", "halfsets", "spectrum", "em")
+
+
 @pytest.mark.parametrize("fit_mean, prior_mean", [("halfsets", "fit"), ("otherhalf", "spectrum")])
 def test_ppca_refinement_passes_the_other_half_set_means_and_the_signal_spectrum(monkeypatch, fit_mean, prior_mean):
     """``--ppca-fit-mean otherhalf``: the E-step of half-set k gets the regularized mean of the other
