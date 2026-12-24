@@ -238,9 +238,10 @@ whitened residual energy the ten components remove beyond the mean, per particle
 | Without contrast correction | 13.0 | 16.4 |
 | With `--correct-contrast` (beyond a free contrast per particle) | 2.8 | 7.2 |
 
-On the synthetic tilt series above this quantity is higher for the per-particle fit in every
-case, and its difference between the two fits follows the difference in component score
-(rank correlation 0.83 over 15 cases). The largest component of the per-particle fits is the
+On the synthetic tilt series this quantity is higher for the per-particle fit in all 15 cases
+run with both fits, as is the component score, and the ratio of the two fits' values follows
+the difference in component score (rank correlation 0.83; the values span 0.01 to 130 across
+cases, and their plain difference does not follow it). The largest component of the per-particle fits is the
 mean at low resolution (93% of its energy below 125 Å, cosine 0.92 with the mean there),
 with or without contrast correction, and the first component of the per-image fits has the
 same cosine: contrast correction does not remove this direction on these data. After it the
