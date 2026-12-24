@@ -911,10 +911,9 @@ def _iter_processed_batches_half(experiment_dataset, batch_size):
 
     Tilt series are read in batches that pack whole particles up to ``batch_size`` images (the
     default tilt-series iteration yields one particle per batch, which is many small GPU calls).
-    The EM itself treats every tilt image as an independent sample with its own latent and
-    contrast: it estimates the loadings, and the pipeline's embedding then solves one latent
-    per particle in that basis. Tying the tilts of a particle to one latent inside the EM was
-    tried and gave worse eigenvalue scale and embeddings on synthetic tilt series
+    Whole particles per batch are what lets the E-step give the tilt images of a particle one
+    latent and one contrast (``tilt_latent="particle"`` of :func:`EM_step_half`); with
+    ``tilt_latent="image"`` every tilt image is an independent sample
     (docs/math/contrast_in_ppca_em.md, "Tilt series").
     """
     tilt_series = bool(getattr(experiment_dataset, "tilt_series_flag", False))
