@@ -228,6 +228,25 @@ where it improves. For single particles the three settings change little (embedd
 0.01 lower to 0.04 higher with a mask, 0.00 to 0.06 lower without one, no gain on
 experimental data sets) and they stay off.
 
+Experimental data (EMPIAR-10499, 10 tilts per particle, 16,466 particles fitted and 2,000
+held out). Each held-out particle's Fourier pixels are split at random into two halves; the
+particle is embedded from one half and the other half is predicted from that embedding. The
+whitened residual energy the ten components remove beyond the mean, per particle:
+
+| Fit | Per-image fit | Per-particle fit |
+|-----|---------------|------------------|
+| Without contrast correction | 13.0 | 16.4 |
+| With `--correct-contrast` (beyond a free contrast per particle) | 2.8 | 7.2 |
+
+On the synthetic tilt series above this quantity is higher for the per-particle fit in every
+case, and its difference between the two fits follows the difference in component score
+(rank correlation 0.83 over 15 cases). The largest component of the per-particle fits is the
+mean at low resolution (93% of its energy below 125 Å, cosine 0.92 with the mean there),
+with or without contrast correction, and the first component of the per-image fits has the
+same cosine: contrast correction does not remove this direction on these data. After it the
+per-image fits have one or two components before the eigenvalues drop more than tenfold to a
+flat floor; the eigenvalues of the per-particle fits fall off gradually.
+
 Known limit. When the states differ in mass (the ribosome assembly intermediates), the
 per-particle fit gives part of that difference to the contrast: correlation of the estimated
 with the simulated contrast 0.69 to 0.74 at noise level 10, against 0.80 to 0.81 with the
