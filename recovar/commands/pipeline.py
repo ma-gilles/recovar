@@ -583,6 +583,30 @@ def add_args(parser: argparse.ArgumentParser):
         ),
     )
     adv.add_argument(
+        "--ppca-fit-mean",
+        dest="ppca_fit_mean",
+        choices=("halfsets", "otherhalf"),
+        default="halfsets",
+        help=(
+            "Mean the E-step of the PPCA fit compares the images with. halfsets (default): the average of the two "
+            "unregularized half-set reconstructions, which holds the noise of every image. otherhalf: the images of "
+            "each half-set are compared with the regularized mean of the other half-set, which holds none of their "
+            "noise. The M-step subtracts the half-set average in both cases."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-prior-mean",
+        dest="ppca_prior_mean",
+        choices=("fit", "spectrum"),
+        default="fit",
+        help=(
+            "Where the initial prior of the PPCA components takes its variance in shells with no reliable direct "
+            "estimate: a multiple of the shell power of the mean. fit (default): the power of the mean of the fit, "
+            "which there is its reconstruction noise. spectrum: the signal spectrum estimated for the regularization "
+            "of the mean (from the half-set FSC), with the direct estimate taken around the regularized mean."
+        ),
+    )
+    adv.add_argument(
         "--ppca-tilt-latent",
         dest="ppca_tilt_latent",
         choices=("image", "particle"),
@@ -1593,6 +1617,20 @@ def _run_ppca_refinement(
             if crossfit
             else None
         )
+        # E-step of the fit: the images of half-set k compared with the regularized mean of the other half-set.
+        other_half_means = (
+            [means.corrected1reg, means.corrected0reg]
+            if str(getattr(args, "ppca_fit_mean", "halfsets")) == "otherhalf"
+            else None
+        )
+        # Initial prior of the components from the signal spectrum of the mean: the direct estimate
+        # around the regularized mean, the other shells from the signal power per Fourier voxel.
+        prior_mean, prior_mean_power = None, None
+        if str(getattr(args, "ppca_prior_mean", "fit")) == "spectrum":
+            prior_mean = ((np.asarray(means.corrected0reg) + np.asarray(means.corrected1reg)) / 2).astype(
+                np.asarray(means.combined).dtype
+            )
+            prior_mean_power = np.asarray(means.prior, dtype=np.float64).real.reshape(dataset.volume_shape)
         if target_size < source_size:
             directory = temporary_files.enter_context(tempfile.TemporaryDirectory(prefix="ppca-", dir=args.outdir))
             fit_dataset = ppca_downsample.make_fitting_dataset(dataset, target_size, directory, batch_size, gpu_memory)
@@ -1604,11 +1642,37 @@ def _run_ppca_refinement(
                     ppca_downsample.crop_mean_and_masks(fold_mean, [], dataset.volume_shape, target_size)[0]
                     for fold_mean in crossfit_means
                 ]
+            if other_half_means is not None:
+                other_half_means = [
+                    ppca_downsample.crop_mean_and_masks(half_mean, [], dataset.volume_shape, target_size)[0]
+                    for half_mean in other_half_means
+                ]
+            if prior_mean is not None:
+                prior_mean = ppca_downsample.crop_mean_and_masks(prior_mean, [], dataset.volume_shape, target_size)[0]
+                # A power on the fitting grid: the square of the amplitude factor of crop_mean_and_masks.
+                start = (source_size - target_size) // 2
+                window = (slice(start, start + target_size),) * 3
+                prior_mean_power = prior_mean_power[window] * (target_size / source_size) ** 4
 
         W_init = _make_ppca_initial_loading(fit_dataset.volume_size, basis_size, volume_shape=fit_dataset.volume_shape)
         prior_info = ppca_prior_estimation.estimate_hybrid_shell_prior_from_data(
-            fit_dataset, fit_mean, basis_size, fit_dataset.volume_shape, batch_size
+            fit_dataset,
+            fit_mean if prior_mean is None else prior_mean,
+            basis_size,
+            fit_dataset.volume_shape,
+            batch_size,
+            **({} if prior_mean_power is None else {"mean_power": prior_mean_power.reshape(-1)}),
         )
+        if "hybrid_prior_shells" in prior_info:
+            prior_shells = np.asarray(prior_info["hybrid_prior_shells"])
+            logger.info(
+                "PPCA initial prior of the components (%s): variance at shell 10 / last shell %.3g / %.3g, "
+                "last reliable shell %s",
+                str(getattr(args, "ppca_prior_mean", "fit")),
+                float(prior_shells[min(10, len(prior_shells) - 1)]),
+                float(prior_shells[-1]),
+                prior_info.get("last_reliable_shell"),
+            )
         if getattr(options, "ignore_zero_frequency", False):
             # The prior describes the volume and is estimated with the measured noise; only the fit
             # ignores the zero frequency, as the embedding does.
@@ -1652,6 +1716,7 @@ def _run_ppca_refinement(
             crossfit_folds=n_crossfit_folds,
             crossfit_noise_scale=crossfit_noise_scale,
             crossfit_means=crossfit_means,
+            statistics_means=other_half_means,
         )
 
     mean_power = float(np.sum(np.abs(np.asarray(fit_mean)) ** 2))
@@ -2411,6 +2476,8 @@ def standard_recovar_pipeline(args):
                 "ppca_tilt_latent": str(getattr(args, "ppca_tilt_latent", "image")),
                 "ppca_fit_contrast": str(getattr(args, "ppca_fit_contrast", None) or "particle"),
                 "ppca_pc_prior_update": str(getattr(args, "ppca_pc_prior_update", "em")),
+                "ppca_fit_mean": str(getattr(args, "ppca_fit_mean", "halfsets")),
+                "ppca_prior_mean": str(getattr(args, "ppca_prior_mean", "fit")),
                 "embedding_source": ppca_result["embedding_source"],
             }
         else:

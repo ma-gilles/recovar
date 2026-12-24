@@ -90,8 +90,13 @@ def _e_step_half_inner(
     disc_type_mean,
     disc_type,
     z_prior_precision_diag,  # (q,) array of 1/var per dim. Use jnp.ones(q) for identity prior.
+    mean_for_statistics=None,
 ):
     """JIT'd E-step core: computes sufficient stats and c=1 posterior.
+
+    ``mean_for_statistics`` (prepared like ``mean``): the mean in the statistics ``h``, ``t`` and
+    ``nu``, when it is not the one the M-step subtracts (``mean``, whose whitened projection is
+    returned). See ``statistics_means`` of :func:`EM`.
 
     Returns sufficient statistics (H, g, h, t, nu, y_norm_sq) plus
     noise-whitened images/mean/CTF for backprojection, and the standard
@@ -116,6 +121,16 @@ def _e_step_half_inner(
         / jnp.sqrt(noise_variance_half)
     )
 
+    statistics_mean_half = projected_mean_half
+    if mean_for_statistics is not None:
+        statistics_mean_half = (
+            core.slice_volume(
+                mean_for_statistics, rotation_matrices, image_shape, volume_shape, disc_type_mean, half_image=True
+            )
+            * ctf_evaluator(CTF_params, image_shape, voxel_size, half_image=True)
+            / jnp.sqrt(noise_variance_half)
+        )
+
     ctf_squared_half = CTF_half**2
 
     PW_half = batch_over_vol_slice_volume_half(W_half, rotation_matrices, image_shape, volume_shape, disc_type)
@@ -126,9 +141,9 @@ def _e_step_half_inner(
     # Sufficient statistics for latent posterior
     H = (PW_w @ PW_half.transpose(0, 2, 1)).real
     g = (PW_w @ images_half[..., None]).real.squeeze(-1)
-    h = (PW_w @ projected_mean_half[..., None]).real.squeeze(-1)
-    t = jnp.sum(rfft_w * jnp.real(jnp.conj(images_half) * projected_mean_half), axis=-1)
-    nu = jnp.sum(rfft_w * jnp.real(jnp.conj(projected_mean_half) * projected_mean_half), axis=-1)
+    h = (PW_w @ statistics_mean_half[..., None]).real.squeeze(-1)
+    t = jnp.sum(rfft_w * jnp.real(jnp.conj(images_half) * statistics_mean_half), axis=-1)
+    nu = jnp.sum(rfft_w * jnp.real(jnp.conj(statistics_mean_half) * statistics_mean_half), axis=-1)
     y_norm_sq = jnp.sum(rfft_w * jnp.real(jnp.conj(images_half) * images_half), axis=-1)
 
     # Standard c=1 posterior (always computed — used for LL and as fallback).
@@ -146,7 +161,7 @@ def _e_step_half_inner(
         u = b_n.squeeze(-1)
         quad = jnp.real(jnp.sum(jnp.conj(u) * (M_n_inv @ u[..., None]).squeeze(-1), axis=-1))
         r2 = jnp.sum(rfft_w * jnp.real(jnp.conj(images_half) * images_half), axis=-1)
-        centered_half = images_half - projected_mean_half
+        centered_half = images_half - statistics_mean_half
         r2 = jnp.sum(rfft_w * jnp.real(jnp.conj(centered_half) * centered_half), axis=-1)
         L = jnp.linalg.cholesky(M_n)
         logdetM = 2.0 * jnp.sum(jnp.log(jnp.real(jnp.diagonal(L, axis1=1, axis2=2))), axis=-1)
@@ -207,8 +222,13 @@ def E_M_step_batch_half(
     moments_out=None,
     group_ids=None,
     contrast_scales="particle",
+    mean_for_statistics=None,
 ):
     """Half-spectrum, upper-triangular-LHS variant of :func:`E_M_step_batch`.
+
+    ``mean_for_statistics``: the mean the E-step compares the images with (statistics ``h``,
+    ``t``, ``nu``) when it differs from ``mean``, which the right-hand side of the M-step
+    subtracts (``statistics_means`` of :func:`EM`).
 
     E-step is JIT'd. LHS backprojection uses the fused CUDA kernel.
     When contrast_mode != "none", uses contrast-weighted moments:
@@ -275,6 +295,7 @@ def E_M_step_batch_half(
         disc_type_mean,
         disc_type,
         z_prior_precision_diag,
+        mean_for_statistics=mean_for_statistics,
     )
     H_fixed_loadings = H
     if loading_cov_shell is not None:
@@ -984,8 +1005,13 @@ def EM_step_half(
     extras_out=None,
     tilt_latent="image",
     contrast_scales="particle",
+    statistics_means=None,
 ):
     """Half-spectrum EM step for L2-regularized PPCA.
+
+    ``statistics_means``: one mean (full Fourier volume) per dataset of ``halfset_datasets``, the
+    mean its images are compared with in the E-step (``statistics_means`` of :func:`EM`). None:
+    ``mean_estimate``.
 
     ``tilt_latent``: ``"particle"`` gives the tilt images of a cryo-ET particle one latent
     variable and one contrast in the E-step (``group_ids`` of :func:`E_M_step_batch_half`);
@@ -1029,6 +1055,14 @@ def EM_step_half(
         volume_shape,
         disc_type_mean,
     )
+    if statistics_means is None:
+        statistics_means_for_slicing = [None] * len(halfset_datasets)
+    else:
+        if len(statistics_means) != len(halfset_datasets):
+            raise ValueError(f"{len(statistics_means)} statistics means for {len(halfset_datasets)} datasets")
+        statistics_means_for_slicing = [
+            _prepare_mean_estimate_for_slicing(mean, mean, volume_shape, disc_type_mean) for mean in statistics_means
+        ]
 
     # Half-volume accumulators.  lhs scales as O(half_vol × q²) — at 256³ it
     # is 7.1 GB for 20 PCs but 15.7 GB for 30 PCs.  For small lhs we keep
@@ -1050,7 +1084,7 @@ def EM_step_half(
     residual_power_sum = None
     n_images_total = 0
 
-    for ds in halfset_datasets:
+    for ds, mean_for_statistics in zip(halfset_datasets, statistics_means_for_slicing):
         particle_of_image = None
         if tilt_latent == "particle" and getattr(ds, "tilt_series_flag", False):
             particle_of_image = _particle_of_each_image(ds)
@@ -1103,6 +1137,7 @@ def EM_step_half(
                 moments_out=_moments,
                 group_ids=group_ids,
                 contrast_scales=contrast_scales,
+                mean_for_statistics=mean_for_statistics,
             )
             second_moment_cs.append(np.array(_moments["second_moment_c"]))
             expected_zs.append(np.array(ez_batch))
@@ -2437,6 +2472,7 @@ def EM(
     pc_prior_fixed=None,
     tilt_latent="image",
     contrast_scales="particle",
+    statistics_means=None,
 ):
     """Run EM for L2-regularized PPCA.
 
@@ -2507,6 +2543,20 @@ def EM(
             every image keeps (fewer images, less evidence), the span the fold's images are scored
             with then misses those components, and their coordinates are undetermined
             (docs/math/ppca_crossfit.md).
+        statistics_means: One mean (Fourier, like ``mean_estimate``) per fitted dataset (the two
+            half-sets, or ``fit_datasets``): the mean its images are compared with in the E-step
+            of the fit, in the statistics ``h``, ``t`` and ``nu`` that the posterior of the
+            contrast and the latent is computed from. Meant for the regularized mean of the other
+            half-set. ``mean_estimate`` is reconstructed from every image, so it holds the noise
+            of the image it is compared with: an image gives it about (volume voxels / images)
+            degrees of freedom, and its inner product with its own noise in the mean is that many
+            noise variances, next to the energy of the projected mean in the image. The contrast
+            against such a mean is pulled to one (unregularized mean) or above the truth
+            (regularized mean), and the contrast variance left over is fitted by the loadings.
+            The E-step needs the expectation of the density given the other images. The M-step
+            still subtracts ``mean_estimate``: with a different mean per half-set the residuals of
+            the two half-sets are offset against each other and the loadings fit the offset. With
+            cross-fitting the fits without a fold use the same means for the images they keep.
         contrast_scales: What the contrast multiplies in the fit of the loadings. ``"particle"``:
             ``y = c A (mu + W z)``. ``"mean"``: ``y = c A mu + A W z``, where the latent carries the
             amplitude of the deviation from the mean; the posterior of ``(c, z)`` is then Gaussian
@@ -2619,6 +2669,10 @@ def EM(
             )
         covariance_datasets = [_dataset_of_images(experiment_dataset, indices) for indices in per_fold]
     halfset_datasets = _materialize_halfsets(experiment_dataset) if fit_datasets is None else list(fit_datasets)
+    if statistics_means is not None and len(statistics_means) != len(halfset_datasets):
+        raise ValueError(
+            f"statistics_means has {len(statistics_means)} means for {len(halfset_datasets)} fitted datasets"
+        )
     if volume_mask is None:
         volume_mask = np.ones(experiment_dataset.volume_shape)
     if dilated_volume_mask is None:
@@ -2724,6 +2778,7 @@ def EM(
             extras_out=_step_extras if loading_uncertainty else None,
             tilt_latent=tilt_latent,
             contrast_scales=contrast_scales,
+            statistics_means=statistics_means,
         )
         posterior_info = {"mean_c": np.asarray(mean_c, dtype=np.float32)}
         if loading_uncertainty:
@@ -3035,12 +3090,15 @@ def EM(
         loadings_without_fold = []
         for left_out, fold in enumerate(folds):
             logger.info("cross-fit: fitting the loadings without fold %d of %d", left_out, len(folds))
+            # The images a fit keeps are compared with the statistics mean of their half-set.
             if len(folds) == 2:
                 other_images = [halfset_datasets[1 - left_out]]
+                other_means = None if statistics_means is None else [statistics_means[1 - left_out]]
             else:
                 other_images = [
                     _dataset_of_images(experiment_dataset, np.setdiff1d(halfset_images[k], fold[k])) for k in range(2)
                 ]
+                other_means = statistics_means
             loadings_without_fold.append(
                 EM(
                     experiment_dataset,
@@ -3048,6 +3106,7 @@ def EM(
                     W_initial,
                     W_prior_initial,
                     fit_datasets=other_images,
+                    statistics_means=other_means,
                     **fold_fit_arguments,
                 )[2]
             )

@@ -1101,6 +1101,89 @@ def test_run_ppca_refinement_ignores_zero_frequency_in_the_fit_not_in_the_prior(
     np.testing.assert_allclose(seen["em"], [2.0e16, 3.0])
 
 
+@pytest.mark.parametrize("fit_mean, prior_mean", [("halfsets", "fit"), ("otherhalf", "spectrum")])
+def test_ppca_refinement_passes_the_other_half_set_means_and_the_signal_spectrum(monkeypatch, fit_mean, prior_mean):
+    """``--ppca-fit-mean otherhalf``: the E-step of half-set k gets the regularized mean of the other
+    half-set. ``--ppca-prior-mean spectrum``: the prior is estimated around the regularized mean with
+    the signal spectrum of the mean as the power of its scaffold."""
+    dataset = SimpleNamespace(volume_shape=(2, 2, 2), volume_size=8, grid_size=2, voxel_size=1.0)
+    means = SimpleNamespace(
+        combined=np.full(8, 5.0, dtype=np.complex64),
+        corrected0reg=np.full(8, 1.0, dtype=np.complex64),
+        corrected1reg=np.full(8, 3.0, dtype=np.complex64),
+        prior=np.arange(1.0, 9.0),
+    )
+    seen = {}
+
+    def _fake_prior(dataset_, mean_estimate, npc, volume_shape, batch_size, **scaffold):
+        seen["prior_mean"] = np.asarray(mean_estimate)
+        seen["scaffold"] = scaffold
+        return {"W_prior": np.ones((8, npc), dtype=np.float32)}
+
+    def _fake_em(dataset_, mean_estimate, W_init, W_prior, **kwargs):
+        seen["fit_mean"] = np.asarray(mean_estimate)
+        seen["statistics_means"] = kwargs["statistics_means"]
+        q = W_init.shape[1]
+        return (
+            np.ones((8, q), dtype=np.complex128),
+            np.arange(1, q + 1, dtype=np.float64),
+            np.ones((8, q), dtype=np.complex128),
+            np.zeros((1, q), dtype=np.float32),
+            np.tile(np.eye(q, dtype=np.float32), (1, 1, 1)),
+            [{"Iteration": 0}],
+            {"mean_c": np.ones(1, dtype=np.float32)},
+        )
+
+    def _fake_compute_embeddings(*args_, **kwargs_):
+        return (
+            tuple({2: np.zeros((1, 2), dtype=np.float32)} for _ in range(2))
+            + tuple({2: np.tile(np.eye(2, dtype=np.float32), (1, 1, 1))} for _ in range(2))
+            + tuple({2: np.ones(1, dtype=np.float32)} for _ in range(2))
+        )
+
+    monkeypatch.setattr(pipeline_cmd.ppca_prior_estimation, "estimate_hybrid_shell_prior_from_data", _fake_prior)
+    monkeypatch.setattr(pipeline_cmd.ppca_module, "EM", _fake_em)
+    monkeypatch.setattr(pipeline_cmd, "_compute_embeddings", _fake_compute_embeddings)
+
+    pipeline_cmd._run_ppca_refinement(
+        dataset,
+        means,
+        np.ones((2, 2, 2), dtype=np.float32),
+        SimpleNamespace(zs_dim_to_test=[2], ignore_zero_frequency=False),
+        SimpleNamespace(
+            ppca_zdim=2,
+            ppca_contrast_mode="auto",
+            correct_contrast=False,
+            ppca_em_iters=1,
+            use_complement_mask=False,
+            ppca_use_gridding_correction=True,
+            ppca_projected_covariance=False,
+            ppca_downsample_resolution="off",
+            tilt_series=False,
+            ppca_fit_mean=fit_mean,
+            ppca_prior_mean=prior_mean,
+        ),
+        batch_size=4,
+        gpu_memory=40,
+        covariance_options={"disc_type": "linear_interp", "disc_type_u": "linear_interp", "mask_images_in_proj": True},
+        focus_masks=[np.ones((2, 2, 2), dtype=np.float32)],
+        zdim_for_rest=20,
+        solvent_mask=np.ones((2, 2, 2), dtype=np.float32),
+    )
+
+    # The M-step subtracts the half-set average in both cases.
+    np.testing.assert_array_equal(seen["fit_mean"], means.combined)
+    if fit_mean == "halfsets":
+        assert seen["statistics_means"] is None
+        np.testing.assert_array_equal(seen["prior_mean"], means.combined)
+        assert seen["scaffold"] == {}
+    else:
+        assert seen["statistics_means"][0] is means.corrected1reg
+        assert seen["statistics_means"][1] is means.corrected0reg
+        np.testing.assert_array_equal(seen["prior_mean"], np.full(8, 2.0, dtype=np.complex64))
+        np.testing.assert_array_equal(seen["scaffold"]["mean_power"], means.prior)
+
+
 def test_select_ppca_crossfit_images_draws_from_both_half_sets():
     dataset = SimpleNamespace(n_images=40, halfset_indices=[np.arange(0, 40, 2), np.arange(1, 40, 2)])
 

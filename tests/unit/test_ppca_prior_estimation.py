@@ -69,3 +69,29 @@ def test_repair_shell_total_with_mean_sq_falls_back_when_no_shell_is_reliable():
     np.testing.assert_array_equal(repaired["tail_fallback_mask"], np.ones(shell_total.size, dtype=bool))
     assert repaired["last_reliable_shell"] == -1
     assert repaired["median_ratio"] == 1.0
+
+
+def test_hybrid_shell_prior_takes_the_scaffold_from_the_given_mean_power(monkeypatch):
+    """Unreliable shells follow ``mean_power`` when it is given, ``|mean|^2`` otherwise."""
+    volume_shape = (16, 16, 16)
+    direct = np.array([10.0, 8.0, 6.0, 4.0, 2.0, -1.0, -1.0], dtype=np.float32)
+    mean_sq = np.array([5.0, 4.0, 3.0, 2.0, 1.0, 0.5, 0.25], dtype=np.float32)
+    given_power = np.array([5.0, 4.0, 3.0, 2.0, 1.0, 0.1, 0.01], dtype=np.float32)
+    mean_estimate = np.sqrt(_radial_volume(mean_sq, volume_shape)).astype(np.complex64)
+    monkeypatch.setattr(
+        prior_estimation,
+        "estimate_gaussian_shell_prior_from_data",
+        lambda *args: {"shell_mean": direct.copy()},
+    )
+
+    from_mean = prior_estimation.estimate_hybrid_shell_prior_from_data(None, mean_estimate, 1, volume_shape, 4)
+    from_power = prior_estimation.estimate_hybrid_shell_prior_from_data(
+        None, mean_estimate, 1, volume_shape, 4, mean_power=_radial_volume(given_power, volume_shape)
+    )
+
+    n = direct.size
+    np.testing.assert_allclose(from_mean["mean_sq_shells"][:n], mean_sq, rtol=1e-5)
+    np.testing.assert_allclose(from_power["mean_sq_shells"][:n], given_power, rtol=1e-5)
+    # Shells with a direct estimate keep it; the two last follow the power they were given (ratio 2).
+    np.testing.assert_allclose(from_mean["hybrid_prior_shells"][:n], [10, 8, 6, 4, 2, 1.0, 0.5], rtol=1e-5)
+    np.testing.assert_allclose(from_power["hybrid_prior_shells"][:n], [10, 8, 6, 4, 2, 0.2, 0.02], rtol=1e-5)

@@ -1908,6 +1908,91 @@ def test_em_crossfit_compares_each_fold_with_the_mean_given_for_it(monkeypatch, 
             np.testing.assert_array_equal(indices, indices_before)
 
 
+@pytest.mark.parametrize("n_folds", [2, 3])
+def test_em_statistics_means_give_every_fit_the_mean_of_the_half_set_of_its_images(monkeypatch, n_folds):
+    """The fit on every image compares half-set k with mean k; so do the fits without a fold, for the
+    images they keep (one half-set with two folds, parts of both with more)."""
+    n_images = 12
+    ppca_impl, dataset, W_initial, _W_step, _B, _seen = _crossfit_em_fixture(monkeypatch, n_images=n_images)
+    halfset_indices = [np.arange(0, n_images, 2), np.arange(1, n_images, 2)]
+    half_means = [np.full(64, 1.0 + k, dtype=np.complex64) for k in range(2)]
+    fake_step = ppca_impl.EM_step_half
+    steps = []
+
+    def recording_step(halfset_datasets, *args, **kwargs):
+        steps.append(([ds.indices for ds in halfset_datasets], kwargs.get("statistics_means")))
+        return fake_step(halfset_datasets, *args, **kwargs)
+
+    monkeypatch.setattr(ppca_impl, "EM_step_half", recording_step)
+    ppca_impl.EM(
+        dataset,
+        np.zeros(64, dtype=np.complex64),
+        W_initial,
+        np.ones((64, 2), dtype=np.float32),
+        EM_iter=1,
+        crossfit_images=np.arange(n_images),
+        crossfit_folds=n_folds,
+        statistics_means=half_means,
+    )
+
+    assert len(steps) == 1 + n_folds
+    for fitted, means in steps:
+        assert len(means) == len(fitted)
+        for indices, mean in zip(fitted, means):
+            half = int(indices[0] % 2)
+            assert np.all(np.isin(indices, halfset_indices[half]))
+            assert mean is half_means[half]
+    assert [len(fitted) for fitted, _ in steps] == [2] + [1 if n_folds == 2 else 2] * n_folds
+
+
+def test_em_refuses_statistics_means_that_do_not_match_the_fitted_datasets(monkeypatch):
+    ppca_impl, dataset, W_initial, _W_step, _B, _seen = _crossfit_em_fixture(monkeypatch)
+    arguments = (dataset, np.zeros(64, dtype=np.complex64), W_initial, np.ones((64, 2), dtype=np.float32))
+    one_mean = [np.zeros(64, dtype=np.complex64)]
+    with pytest.raises(ValueError, match="1 means for 2 fitted datasets"):
+        ppca_impl.EM(*arguments, EM_iter=1, statistics_means=one_mean)
+
+
+def test_e_step_statistics_use_the_statistics_mean_and_return_the_projection_of_the_fit_mean():
+    """h, t and nu compare the images with ``mean_for_statistics``; the whitened projected mean that
+    the M-step subtracts stays that of ``mean``."""
+    from recovar.ppca import ppca as ppca_impl
+
+    rng = np.random.default_rng(11)
+    d = _make_em_step_test_data(rng, grid_size=8, n_images=3, basis_size=2)
+    other_mean = jnp.asarray(1.7 * d["mean_full"][::-1].conj())
+
+    def e_step(mean, mean_for_statistics=None):
+        return ppca_impl._e_step_half_inner(
+            d["images_half"],
+            mean,
+            d["W_half"],
+            d["CTF_params"],
+            d["rotation_matrices"],
+            d["translations"],
+            d["voxel_size"],
+            d["noise_variance_half"],
+            d["image_shape"],
+            d["volume_shape"],
+            d["ctf_evaluator"],
+            False,
+            "linear_interp",
+            "linear_interp",
+            jnp.ones(2, dtype=np.float32),
+            mean_for_statistics=mean_for_statistics,
+        )
+
+    fit = e_step(d["mean_full"])
+    other = e_step(other_mean)
+    mixed = e_step(d["mean_full"], mean_for_statistics=other_mean)
+
+    projected_mean, h, t, nu = 4, 9, 10, 11
+    np.testing.assert_allclose(np.asarray(mixed[projected_mean]), np.asarray(fit[projected_mean]), rtol=1e-6)
+    for statistic in (h, t, nu):
+        np.testing.assert_allclose(np.asarray(mixed[statistic]), np.asarray(other[statistic]), rtol=1e-5, atol=1e-6)
+        assert not np.allclose(np.asarray(mixed[statistic]), np.asarray(fit[statistic]), rtol=1e-3)
+
+
 def test_em_refuses_crossfit_means_that_do_not_match_the_folds(monkeypatch):
     ppca_impl, dataset, W_initial, _W_step, _B, _seen = _crossfit_em_fixture(monkeypatch)
     arguments = (dataset, np.zeros(64, dtype=np.complex64), W_initial, np.ones((64, 2), dtype=np.float32))
