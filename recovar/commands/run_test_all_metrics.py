@@ -580,6 +580,29 @@ def load_u_real_for_metrics(pipeline_output, n_pcs):
     return np.asarray(pipeline_output.get_u_real(n_pcs))
 
 
+def true_contrasts_in_layout_of(estimated, per_image_contrast, tilt_groups):
+    """True contrasts in the layout of the estimate: one per image, or one per tilt-series particle.
+
+    A tilt series run with the contrast shared by the tilt images of a particle (the pipeline's
+    default) stores one contrast per particle, in the order of the particle index ``tilt_groups``.
+    The truth per particle is then the mean of the true contrasts of its tilt images.
+    """
+    estimated = np.asarray(estimated).reshape(-1)
+    per_image_contrast = np.asarray(per_image_contrast).reshape(-1)
+    if estimated.shape == per_image_contrast.shape:
+        return per_image_contrast
+    if tilt_groups is None:
+        raise ValueError(f"{estimated.size} estimated contrasts for {per_image_contrast.size} images")
+    tilt_groups = np.asarray(tilt_groups).reshape(-1)
+    counts = np.bincount(tilt_groups)
+    if tilt_groups.shape != per_image_contrast.shape or estimated.shape != counts.shape or np.any(counts == 0):
+        raise ValueError(
+            f"{estimated.size} estimated contrasts match neither the {per_image_contrast.size} images "
+            f"nor the {counts.size} particles"
+        )
+    return np.bincount(tilt_groups, weights=per_image_contrast) / counts
+
+
 def load_unsorted_embedding_component(pipeline_output, entry, key, cache=None):
     """
     Load one unsorted embedding component in original (simulation) order.
@@ -1156,7 +1179,11 @@ def main():
     _, averaged_variance = metrics.variance_of_zs(unsorted_zs, particle_assignment)
     all_scores["embedding_squared_error_10"] = averaged_variance
 
-    gt_contrasts = synt.contrasts
+    gt_contrasts = true_contrasts_in_layout_of(
+        load_unsorted_embedding_component(pipeline_output, "contrasts", 4, cache=embedding_cache),
+        synt.contrasts,
+        sim_info.get("tilt_groups") if tilt_series else None,
+    )
     for zdim_val in [4, 10]:
         for noreg in [False, True]:
             entry = "contrasts_noreg" if noreg else "contrasts"

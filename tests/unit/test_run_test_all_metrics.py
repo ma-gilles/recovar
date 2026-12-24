@@ -1199,3 +1199,16 @@ def test_compute_noise_variance_metrics_accepts_python_lists_for_per_tilt(tmp_pa
     )
     assert "noise_correlation_per_tilt" in scores
     assert len(scores["noise_correlation_per_tilt"]) == 2
+
+
+def test_true_contrasts_follow_the_layout_of_the_estimate():
+    per_image = np.array([1.0, 1.0, 0.5, 0.7, 0.9, 0.9])
+    tilt_groups = np.array([0, 0, 1, 1, 2, 2])
+
+    np.testing.assert_array_equal(rtam.true_contrasts_in_layout_of(np.zeros(6), per_image, None), per_image)
+    np.testing.assert_array_equal(rtam.true_contrasts_in_layout_of(np.zeros(6), per_image, tilt_groups), per_image)
+    np.testing.assert_allclose(rtam.true_contrasts_in_layout_of(np.zeros(3), per_image, tilt_groups), [1.0, 0.6, 0.9])
+    with pytest.raises(ValueError, match="for 6 images"):
+        rtam.true_contrasts_in_layout_of(np.zeros(3), per_image, None)
+    with pytest.raises(ValueError, match="nor the 3 particles"):
+        rtam.true_contrasts_in_layout_of(np.zeros(4), per_image, tilt_groups)
