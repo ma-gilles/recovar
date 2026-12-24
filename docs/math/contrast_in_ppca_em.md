@@ -157,24 +157,89 @@ All with the cross-fit means of `ppca_crossfit.md`, "The mean a fold is compared
 
 ## Tilt series
 
-For cryo-ET the EM treats every tilt image as an independent sample with its own latent and
-contrast, exactly as for single-particle images; only the batching differs (whole particles
-are packed into each batch). The fitted loadings estimate the same covariance. The latent
-covariance, the contrast prior and the posteriors of the cross-fit then use one latent and
-one contrast per particle, shared by its tilt images (`ppca_crossfit.md`, "Tilt series"), and
-the pipeline embeds each particle with that posterior. One contrast per particle is the
-pipeline default for tilt series (`--shared_contrast_across_tilts`, for the covariance
-estimator too); `--no-shared_contrast_across_tilts` estimates one per tilt image, and PPCA then
-embeds with the pipeline's per-particle embedding.
+The tilt images of a particle share one conformation and, by default, one contrast
+(`--shared_contrast_across_tilts`, for the covariance estimator too;
+`--no-shared_contrast_across_tilts` estimates one per tilt image, and PPCA then embeds with
+the pipeline's per-particle embedding). With the variational E-step the fit of the loadings
+uses that model: the statistics of the tilt images of a particle are summed (`group_ids` of
+`E_M_step_batch_half`) and the particle gets one latent and one contrast. This is
+`--ppca-tilt-latent particle`, the default for tilt series. `--ppca-tilt-latent image`
+treats every tilt image as an independent sample in the fit, as for single-particle images:
+the loadings then estimate the same covariance with an E-step that does not know which
+images belong together. With either fit the latent covariance, the contrast prior and the
+posteriors of the cross-fit use one latent and one contrast per particle
+(`ppca_crossfit.md`, "Tilt series"), and the pipeline embeds each particle with that
+posterior.
 
-Tying the tilts of a particle to one latent and one contrast inside the E-step of the fit
-(summing the statistics over the particle, `group_ids` of `E_M_step_batch_half`) is the
-option `--ppca-tilt-latent particle`; the default is `image`. On synthetic tilt series (21
-tilts, 3000 particles, contrast of standard deviation 0.3) the per-particle fit embedded
-worse than the per-image fit with the contrast on the mean only: embedding score 0.60
-against 0.83 with a focus and a complement mask at noise level 30, and 0.73 against 0.79
-with one mask. With the masks one of its components followed the contrast (correlation 0.60
-between a coordinate and the simulated contrast, against 0.11).
+The per-particle fit needs three settings, which are its defaults
+(`_resolve_ppca_fit_options`); without the first two it embeds worse than the per-image fit.
+
+- **The mean of the E-step** (`--ppca-fit-mean otherhalf`, `statistics_means` of `EM`). The
+  mean is reconstructed from every image, so it holds the noise of the image it is compared
+  with. Let $T$ be the energy of the projected true mean in an image (whitened) and $S$ the
+  sum over its pixels of CTF$^2$ over the data precision of the voxel, about (volume voxels /
+  images): the inner product of the image's noise with its own contribution to the mean.
+  The least-squares contrast against the unregularized mean is $(c^\ast T + S)/(T + S)$ for a
+  true contrast $c^\ast$: pulled to one. On synthetic tilt series the contrast prior of the
+  fit had standard deviation 0.13 against 0.315 around the true mean ($S \approx 1.4\,T$),
+  and the contrast variance left over was fitted by a component (correlation 0.60 between
+  a coordinate and the simulated contrast). A regularized mean of the same images gives
+  $E[c] > 1$ instead. The E-step needs the expectation of the density given the other
+  images: the images of each half-set are compared with the regularized mean of the other
+  half-set (slope of the true contrast on the estimate 0.96, no component along the
+  contrast). The M-step still subtracts the half-set average: with one mean per half-set
+  the residuals of the two half-sets are offset and the loadings fit the offset.
+- **The starting prior of the loadings** (`--ppca-prior-mean spectrum`). In shells with no
+  reliable direct estimate the prior variance starts as a multiple of the shell power of
+  the mean (`estimate_hybrid_shell_prior_from_data`). The power of the unregularized mean
+  there is its reconstruction noise: at noise level 30 the last shell started at
+  $9.2\times10^2$, against 2.0 around the true mean. The type-II update does not move a
+  shell where the data say nothing, and with the variational E-step that prior variance is
+  the posterior variance of the loadings, which enters the latent precision for every pixel
+  of every tilt image of the particle. The latent is then shrunk to zero, the loadings
+  receive no data and their covariance stays the prior: nine of ten components ended with
+  their starting prior at every shell. This is a stationary point of the bound reached from
+  the start, not a property of the model. The scaffold now uses the signal spectrum of the
+  mean estimated for its regularization (from the half-set FSC), and the direct estimate is
+  taken around the regularized mean.
+- **The update of the per-component prior** (`--ppca-pc-prior-update mackay`). From the
+  lower start the EM update regrows the variance of shells with weak signal slowly; MacKay's
+  update has the same fixed points and reaches them in far fewer iterations
+  (`ppca_loading_uncertainty.md`, "The update: EM or MacKay's"). It also switches off the
+  components that the data do not support.
+
+Synthetic tilt series (21 tilts per particle, 3000 particles, simulated contrast of standard
+deviation 0.3), embedding score / component score against the true components:
+
+| Case | Per-image fit | Per-particle fit |
+|------|---------------|------------------|
+| IgG, noise 10 | 0.895 / 0.477 | 0.890 / 0.588 |
+| IgG, noise 30 | 0.785 / 0.288 | 0.798 / 0.469 |
+| IgG, focus mask, noise 10 | 0.875 / 0.616 | 0.898 / 0.699 |
+| IgG, focus mask, noise 30 | 0.828 / 0.452 | 0.803 / 0.606 |
+| IgG, focus and complement masks, noise 30 | 0.826 / 0.451 | 0.808 / 0.607 |
+| Ribosome assembly, focus mask, noise 10 | 0.794 / 0.494 | 0.796 / 0.582 |
+| Ribosome assembly, focus mask, noise 30 | 0.625 / 0.257 | 0.714 / 0.494 |
+| Ribosome assembly, focus and complement masks, noise 10 | 0.804 / 0.488 | 0.809 / 0.591 |
+| 5NRL, noise 10 | 0.000 / 0.001 | 0.542 / 0.175 |
+
+The components are closer to the truth in every case; the embedding is within 0.03 except
+where it improves. For single particles the three settings change little (embedding score
+0.01 lower to 0.04 higher with a mask, 0.00 to 0.06 lower without one, no gain on
+experimental data sets) and they stay off.
+
+Known limit. When the states differ in mass (the ribosome assembly intermediates), the
+per-particle fit gives part of that difference to the contrast: correlation of the estimated
+with the simulated contrast 0.69 to 0.74 at noise level 10, against 0.80 to 0.81 with the
+per-image fit, and contrasts spread too wide (slope of the truth on the estimate 0.54 to
+0.66). In $y = c\,A\mu + AWz$ the two descriptions $c\,\mu + Wz = (c - \gamma^\top z)\,\mu +
+(W + \mu\gamma^\top) z$ give the same images, and the shell prior charges a multiple of the
+mean in a loading more than the contrast prior charges the same variance. Three changes of
+the model were tried and rejected, because each ended with a loading equal to the mean, which
+the cross-fit cannot separate from the contrast: an unpenalized step along this direction
+after the M-step, a prior with a free variance along the mean, and a contrast prior whose
+mean follows the latent, $c \mid z \sim N(1 + \gamma^\top z, s^2)$. Conformational changes
+(IgG) are not affected (correlation 0.94 against 0.93).
 
 Not supported for tilt series: a reduced fitting box (`--ppca-downsample-resolution` other
 than `auto`, which keeps the pipeline box), `--ppca-embed-use-em-contrasts`, and the
@@ -192,6 +257,8 @@ projected-covariance and RefitB refinements.
 | EM threading | `recovar/ppca/ppca.py:EM_step_half` |
 | Tilt-series batching | `recovar/ppca/ppca.py:_iter_processed_batches_half` |
 | Tilt-series option checks | `recovar/commands/pipeline.py:_run_ppca_refinement` |
+| Defaults of the tilt-series fit | `recovar/commands/pipeline.py:_resolve_ppca_fit_options` |
+| Mean of the E-step statistics | `recovar/ppca/ppca.py:_e_step_half_inner` (`mean_for_statistics`) |
 | Per-particle posteriors (tilt series) | `recovar/ppca/ppca.py:_posteriors_from_statistics` |
 | Shared tilt contrast default | `recovar/commands/pipeline.py:_resolve_shared_tilt_contrast` |
 | Spectral eigendecomp | `recovar/ppca/contrast_posterior.py:_spectral_decomposition` |

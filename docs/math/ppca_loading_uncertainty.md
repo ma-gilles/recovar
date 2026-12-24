@@ -152,8 +152,10 @@ the embedding unchanged ($y = c\,A(\mu + Wz)$, one contrast per particle).
   share one latent and one contrast in the E-step, the model of the data. The statistics
   add up over the particle (`group_ids` of `E_M_step_batch_half`), so the contrast is read
   from all its tilt images at once: mean $E[c]$ 0.90 to 0.92 on the two masked sets above,
-  1.00 with ten components. It reduces the bias without removing it and embeds worse than
-  the first option (`contrast_in_ppca_em.md`, "Tilt series"); not the default.
+  1.00 with ten components. It reduces the bias without removing it. On its own it embeds
+  worse than the first option; with the other half-set's mean in the E-step and the starting
+  prior from the signal spectrum of the mean it is the default for tilt series, together
+  with the first option (`contrast_in_ppca_em.md`, "Tilt series").
 
 `test_undetermined_loadings_bias_the_particle_contrast_low_but_not_the_mean_contrast`
 (`tests/unit/test_ppca.py`) reproduces the bias and its absence on a toy problem.
