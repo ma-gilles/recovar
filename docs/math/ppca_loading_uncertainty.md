@@ -40,6 +40,15 @@ squared norm of the whitened image does not. The noise update from the residuals
 the cross-fit (`ppca_crossfit.md`) uses the norm of the image's projection on the model and
 is not affected.
 
+Check on simulated data (2026-12-25, noise level 10, contrast spread 0.3, same seed stored
+before and after the multiplication; PC accuracy about the true mean, embedding accuracy):
+
+| Data set | Images as recorded | Premultiplied | Covariance, premultiplied |
+| --- | --- | --- | --- |
+| IgG-1D, 100,000 single particles | 0.593, 0.633 | 0.585, 0.656 | 0.384, 0.048 |
+| IgG-1D, 3,000 particles x 21 tilts | 0.587, 0.890 | 0.588, 0.889 | 0.469, 0.205 |
+| Ribosembly, 3,000 particles x 21 tilts | 0.451, 0.684 | 0.449, 0.656 | 0.358, 0.199 |
+
 ## What goes wrong with the mode in W
 
 The likelihood is invariant under $W \to W G$, $z \to G^{-1} z$ for any invertible
