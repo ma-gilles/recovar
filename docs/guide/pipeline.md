@@ -120,7 +120,6 @@ covariance estimator, PPCA:
 - needs a CUDA GPU (`--accept-cpu` runs need `--no-use-ppca`);
 - takes about twice as long;
 - writes the embeddings of the `--zdim` values up to `--ppca-zdim` only (pass `--ppca-zdim 20` for a 20-dimensional embedding);
-- does not model premultiplied CTFs: with `--premultiplied-ctf` the estimator is covariance unless chosen, and `--use-ppca` is refused;
 - does not use `--low-memory-option` or `--very-low-memory-option`, which plan the covariance estimation; it takes the GPU budget (`--gpu-budget-gb`, else the planner's) to size its EM batches, so one EM step plans for at most half of it.
 
 ## Execution settings
@@ -233,7 +232,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false recovar pipeline ...
     | `--dose-per-tilt` | From file | Dose per tilt |
     | `--angle-per-tilt` | From file | Angle per tilt |
     | `--ntilts` | All | Number of tilts per series |
-    | `--premultiplied-ctf` | False | Input images have pre-multiplied CTF (covariance estimator only) |
+    | `--premultiplied-ctf` | False | Input images have pre-multiplied CTF |
 
 See [Cryo-ET](cryo-et.md) for details.
 

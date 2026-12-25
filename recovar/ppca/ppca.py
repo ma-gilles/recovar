@@ -4,6 +4,7 @@ import functools
 import logging
 from typing import NamedTuple
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -906,6 +907,46 @@ def _loading_covariance_latent_precision(ctf_squared_half, loading_cov_shell, im
     return (radial_weight @ loading_cov_shell.reshape(n_shells, -1)).reshape(-1, basis_size, basis_size)
 
 
+# Premultiplied images: variance of the noise that the CTF did not multiply, as a fraction of the
+# noise variance (docs/math/ppca_loading_uncertainty.md, "Premultiplied CTFs"). It keeps the
+# whitening defined at the zeros of the CTF, where a pixel then carries no weight.
+PREMULTIPLIED_NOISE_FLOOR = 1e-4
+
+
+class _SquaredCTF(eqx.Module):
+    """CTF of the model image in a premultiplied image: the square of the dataset's CTF."""
+
+    ctf: eqx.Module
+
+    def __call__(self, ctf_params, image_shape, voxel_size, *, half_image=False):
+        return self.ctf(ctf_params, image_shape, voxel_size, half_image=half_image) ** 2
+
+
+def _image_ctf_evaluator(dataset):
+    """The CTF that multiplies the model image in the stored images of ``dataset``.
+
+    An image stored after multiplication by its CTF ``C`` (``dataset.premultiplied_ctf``) is
+    ``C^2 P (mu + W z)`` plus noise of variance ``C^2 sigma^2``: the E- and M-steps then run
+    unchanged with the CTF ``C^2`` and the noise of :func:`_image_noise_variance`.
+    """
+    if getattr(dataset, "premultiplied_ctf", False):
+        return _SquaredCTF(dataset.ctf_evaluator)
+    return dataset.ctf_evaluator
+
+
+def _image_noise_variance(dataset, image_indices, ctf_params, *, half_image=True):
+    """Noise variance of the stored images, per pixel (half spectrum unless ``half_image=False``).
+
+    The noise model of the dataset, times ``C^2 + PREMULTIPLIED_NOISE_FLOOR`` for premultiplied
+    images (see :func:`_image_ctf_evaluator`).
+    """
+    noise_variance = dataset.noise.get_half(image_indices) if half_image else dataset.noise.get(image_indices)
+    if not getattr(dataset, "premultiplied_ctf", False):
+        return noise_variance
+    ctf = dataset.ctf_evaluator(ctf_params, dataset.image_shape, dataset.voxel_size, half_image=half_image)
+    return noise_variance * (ctf**2 + PREMULTIPLIED_NOISE_FLOOR)
+
+
 def _iter_processed_batches_half(experiment_dataset, batch_size):
     """Yield processed half-spectrum images, CTF parameters, poses and image indices.
 
@@ -1090,7 +1131,7 @@ def EM_step_half(
         for batch_half, ctf_params, rotation_matrices, translations, batch_image_ind in _iter_processed_batches_half(
             ds, batch_size
         ):
-            noise_variance_half = ds.noise.get_half(batch_image_ind)
+            noise_variance_half = _image_noise_variance(ds, batch_image_ind, ctf_params)
             _moments = {}
             group_ids = None
             if particle_of_image is not None:
@@ -1121,7 +1162,7 @@ def EM_step_half(
                 ds.grid_size,
                 ds.voxel_size,
                 noise_variance_half,
-                ds.ctf_evaluator,
+                _image_ctf_evaluator(ds),
                 compute_ll=True,
                 disc_type_mean=disc_type_mean,
                 disc_type=disc_type,
@@ -1500,10 +1541,10 @@ def _refitb_compute_Gi_hi_from_U_real(
         by_image=not getattr(dataset, "tilt_series_flag", False),
     ):
         images = dataset.process_images(batch, apply_image_mask=apply_image_mask)
-        noise_variance = dataset.noise.get(image_indices)
+        noise_variance = _image_noise_variance(dataset, image_indices, ctf_params, half_image=False)
 
         images = core.translate_images(images, translations, image_shape) / jnp.sqrt(noise_variance)
-        CTF = dataset.ctf_evaluator(ctf_params, image_shape, voxel_size) / jnp.sqrt(noise_variance)
+        CTF = _image_ctf_evaluator(dataset)(ctf_params, image_shape, voxel_size) / jnp.sqrt(noise_variance)
 
         projected_mean = (
             core.slice_volume(
@@ -1671,7 +1712,7 @@ def _latent_posteriors(
         dataset, batch_size
     ):
         moments = {}
-        noise_variance = dataset.noise.get_half(image_indices)
+        noise_variance = _image_noise_variance(dataset, image_indices, ctf_params)
         if noise_scale != 1.0:
             noise_variance = noise_variance * noise_scale
         _, _, ez_batch, smz_batch, _, _, mean_c, _, _, _ = E_M_step_batch_half(
@@ -1688,7 +1729,7 @@ def _latent_posteriors(
             dataset.grid_size,
             dataset.voxel_size,
             noise_variance,
-            dataset.ctf_evaluator,
+            _image_ctf_evaluator(dataset),
             compute_ll=False,
             disc_type_mean=disc_type_mean,
             disc_type=disc_type,
@@ -1832,10 +1873,10 @@ def _latent_statistics(dataset, mean_for_slicing, U_half, batch_size, *, disc_ty
             rotation_matrices,
             translations,
             dataset.voxel_size,
-            dataset.noise.get_half(image_indices),
+            _image_noise_variance(dataset, image_indices, ctf_params),
             dataset.image_shape,
             dataset.volume_shape,
-            dataset.ctf_evaluator,
+            _image_ctf_evaluator(dataset),
             False,
             disc_type_mean,
             disc_type,
@@ -2622,6 +2663,11 @@ def EM(
             f"pc_prior={pc_prior!r} cannot be combined with the projected-covariance or RefitB rotations of W"
         )
     covariance_datasets = None
+    if update_noise and getattr(experiment_dataset, "premultiplied_ctf", False):
+        raise NotImplementedError(
+            "the noise update from the residuals is not available for premultiplied images: their residual "
+            "power near the zeros of the CTF is not that of the radial noise model"
+        )
     if crossfit_means is not None and crossfit_images is None:
         raise ValueError("crossfit_means needs crossfit_images")
     if crossfit_images is not None:
@@ -2986,7 +3032,7 @@ def EM(
             )
             for _ds in halfset_datasets:
                 for _bh, _cp, _rm, _tr, _bi in _iter_processed_batches_half(_ds, batch_size):
-                    _nvh = _ds.noise.get_half(_bi)
+                    _nvh = _image_noise_variance(_ds, _bi, _cp)
                     _, _, _, _, _llb, _, _, _, _, _ = E_M_step_batch_half(
                         _bh,
                         jnp.zeros((_hv, _tsz), dtype=jnp.float32),
@@ -3001,7 +3047,7 @@ def EM(
                         _ds.grid_size,
                         _ds.voxel_size,
                         _nvh,
-                        _ds.ctf_evaluator,
+                        _image_ctf_evaluator(_ds),
                         compute_ll=True,
                         disc_type_mean=disc_type_mean,
                         disc_type=disc_type,

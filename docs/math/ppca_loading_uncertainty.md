@@ -19,6 +19,27 @@ $P_i$ slices the volume at pose $R_i$. $W$ is restricted to a real-space support
 (the mask). The EM of `EM` integrates over $z_i$ and $c_i$ and returns the mode in
 $W$ (M-step: `_pcg_hard_mstep`, see `masked_mstep.md`).
 
+### Premultiplied CTFs
+
+Images stored after multiplication by their CTF (`--premultiplied-ctf`) are
+$\tilde y_i = C_i y_i = c_i\, C_i^2 P_i (\mu + W z_i) + C_i \varepsilon_i$: the same model with
+the CTF $C_i^2$ and the noise variance $C_i^2 \sigma^2$. Every statistic of the E- and M-steps
+is then that of $y_i$: for a model image $x$, $\tilde y^* C^2 x / (C^2 \sigma^2) = y^* C x /
+\sigma^2$ and $|C^2 x|^2 / (C^2 \sigma^2) = |C x|^2 / \sigma^2$. The fit uses the noise variance
+$(C_i^2 + 10^{-4})\, \sigma^2$ (`_image_ctf_evaluator`, `_image_noise_variance`,
+`PREMULTIPLIED_NOISE_FLOOR`): the added term stands for noise that the CTF did not multiply,
+keeps the whitening defined at the zeros of the CTF, and changes the weight of a pixel by the
+factor $C^2/(C^2 + 10^{-4})$. The mean and the covariance estimator use the same model of a
+premultiplied image without that term.
+
+Two limits. A stack that was cropped in real space after the multiplication has, near the
+zeros of the CTF, more noise and signal than $C^2$ predicts (the crop mixes neighbouring
+frequencies); the statistics above weight those pixels by $C^2$, so they stay bounded, but the
+squared norm of the whitened image does not. The noise update from the residuals
+(`update_noise`) uses that norm and is refused for premultiplied images; the noise scale of
+the cross-fit (`ppca_crossfit.md`) uses the norm of the image's projection on the model and
+is not affected.
+
 ## What goes wrong with the mode in W
 
 The likelihood is invariant under $W \to W G$, $z \to G^{-1} z$ for any invertible

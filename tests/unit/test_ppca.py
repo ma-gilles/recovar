@@ -2758,3 +2758,127 @@ def test_em_rejects_an_unknown_contrast_scaling():
 
     with pytest.raises(ValueError, match="contrast_scales must be"):
         ppca_impl.EM(None, None, np.zeros((8, 2)), np.ones((8, 2)), contrast_scales="both")
+
+
+def _premultiplied(d):
+    """``d`` with every image multiplied by its CTF, and the dataset that stores such images."""
+    ctf_half = np.asarray(d["ctf_evaluator"](d["CTF_params"], d["image_shape"], d["voxel_size"], half_image=True))
+    stored = SimpleNamespace(
+        premultiplied_ctf=True,
+        ctf_evaluator=d["ctf_evaluator"],
+        image_shape=d["image_shape"],
+        voxel_size=d["voxel_size"],
+        noise=SimpleNamespace(
+            get_half=lambda indices: d["noise_variance_half"][np.asarray(indices)],
+            get=lambda indices: d["noise_variance"][np.asarray(indices)],
+        ),
+    )
+    return {**d, "images_half": (np.asarray(d["images_half"]) * ctf_half).astype(np.complex64)}, stored, ctf_half
+
+
+def test_premultiplied_images_get_the_squared_ctf_and_the_noise_times_the_squared_ctf():
+    from recovar.ppca import ppca as ppca_impl
+
+    d = _make_em_step_test_data(np.random.default_rng(3), grid_size=8, n_images=4, basis_size=2)
+    _, stored, ctf_half = _premultiplied(d)
+    indices = np.array([2, 0, 3])
+    params = d["CTF_params"][indices]
+    floor = ppca_impl.PREMULTIPLIED_NOISE_FLOOR
+    assert 0 < floor <= 1e-3
+
+    evaluator = ppca_impl._image_ctf_evaluator(stored)
+    np.testing.assert_allclose(
+        np.asarray(evaluator(params, d["image_shape"], d["voxel_size"], half_image=True)),
+        ctf_half[indices] ** 2,
+        rtol=1e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(ppca_impl._image_noise_variance(stored, indices, params)),
+        d["noise_variance_half"][indices] * (ctf_half[indices] ** 2 + floor),
+        rtol=1e-6,
+    )
+    ctf_full = np.asarray(d["ctf_evaluator"](params, d["image_shape"], d["voxel_size"]))
+    np.testing.assert_allclose(np.asarray(evaluator(params, d["image_shape"], d["voxel_size"])), ctf_full**2, rtol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(ppca_impl._image_noise_variance(stored, indices, params, half_image=False)),
+        d["noise_variance"][indices] * (ctf_full**2 + floor),
+        rtol=1e-6,
+    )
+
+    # Images stored as recorded keep the objects of the dataset: that path does not change.
+    stored.premultiplied_ctf = False
+    noise = object()
+    stored.noise = SimpleNamespace(get_half=lambda indices: noise)
+    assert ppca_impl._image_ctf_evaluator(stored) is stored.ctf_evaluator
+    assert ppca_impl._image_noise_variance(stored, indices, params) is noise
+    del stored.premultiplied_ctf
+    assert ppca_impl._image_ctf_evaluator(stored) is stored.ctf_evaluator
+    assert ppca_impl._image_noise_variance(stored, indices, params) is noise
+
+
+@pytest.mark.parametrize("floor, rtol", [(1e-10, 2e-4), (None, 3e-3)])
+def test_e_step_of_premultiplied_images_is_that_of_the_images_before_the_multiplication(monkeypatch, floor, rtol):
+    """``C y`` with the CTF ``C^2`` and the noise ``C^2 sigma^2`` has the statistics of ``y`` with ``C`` and
+    ``sigma^2``, exactly without the noise floor and to its size (1e-4 of the noise) with it."""
+    from recovar.ppca import ppca as ppca_impl
+
+    if floor is not None:
+        monkeypatch.setattr(ppca_impl, "PREMULTIPLIED_NOISE_FLOOR", floor)
+    d = _make_em_step_test_data(np.random.default_rng(19), grid_size=8, n_images=5, basis_size=2)
+    recorded = _per_image_statistics(d)
+    outputs = _run_e_step_no_stats(d, contrast_mode="marginalize", contrast_scales="mean", contrast_variance=0.09)
+
+    multiplied, stored, _ = _premultiplied(d)
+    indices = np.arange(d["n_images"])
+    multiplied["noise_variance_half"] = np.asarray(ppca_impl._image_noise_variance(stored, indices, d["CTF_params"]))
+    multiplied["ctf_evaluator"] = ppca_impl._image_ctf_evaluator(stored)
+    premultiplied = _per_image_statistics(multiplied)
+    premultiplied_outputs = _run_e_step_no_stats(
+        multiplied, contrast_mode="marginalize", contrast_scales="mean", contrast_variance=0.09
+    )
+
+    for name, expected, actual in zip(("H", "g", "h", "t", "nu"), recorded[:5], premultiplied[:5]):
+        np.testing.assert_allclose(actual, expected, rtol=rtol, atol=rtol * np.abs(expected).max(), err_msg=name)
+    for index, name in ((2, "E[z]"), (3, "E[z z^T]"), (6, "E[c]")):
+        expected = np.asarray(outputs[index], dtype=np.float64)
+        np.testing.assert_allclose(
+            np.asarray(premultiplied_outputs[index], dtype=np.float64),
+            expected,
+            rtol=5 * rtol,
+            atol=5 * rtol * np.abs(expected).max(),
+            err_msg=name,
+        )
+
+
+@pytest.mark.gpu
+def test_m_step_sums_of_premultiplied_images_are_those_of_the_images_before_the_multiplication(gpu_device):
+    from recovar.ppca import ppca as ppca_impl
+
+    assert jax.devices()[0] == gpu_device, "Run this native test with a GPU default backend"
+    d = _make_em_step_test_data(np.random.default_rng(23), grid_size=8, n_images=5, basis_size=2)
+    multiplied, stored, _ = _premultiplied(d)
+    indices = np.arange(d["n_images"])
+    multiplied["noise_variance_half"] = np.asarray(ppca_impl._image_noise_variance(stored, indices, d["CTF_params"]))
+    multiplied["ctf_evaluator"] = ppca_impl._image_ctf_evaluator(stored)
+
+    def sums(inputs):
+        lhs = jnp.zeros((inputs["half_volume_size"], ppca_impl._tri_size(inputs["basis_size"])), dtype=np.float32)
+        rhs = jnp.zeros((inputs["half_volume_size"], inputs["basis_size"]), dtype=np.complex64)
+        out = ppca_impl.E_M_step_batch_half(
+            inputs["images_half"], lhs, rhs, inputs["mean_full"], inputs["W_half"], inputs["CTF_params"],
+            inputs["rotation_matrices"], inputs["translations"], inputs["image_shape"], inputs["volume_shape"],
+            inputs["grid_size"], inputs["voxel_size"], inputs["noise_variance_half"], inputs["ctf_evaluator"],
+            compute_ll=False,
+        )  # fmt: skip
+        return np.asarray(out[0], dtype=np.float64), np.asarray(out[1])
+
+    for expected, actual in zip(sums(d), sums(multiplied)):
+        np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=3e-3 * np.abs(expected).max())
+
+
+def test_em_refuses_the_residual_noise_update_for_premultiplied_images():
+    from recovar.ppca import ppca as ppca_impl
+
+    stored = SimpleNamespace(premultiplied_ctf=True)
+    with pytest.raises(NotImplementedError, match="premultiplied"):
+        ppca_impl.EM(stored, None, np.zeros((8, 2)), np.ones((8, 2)), update_noise=True)

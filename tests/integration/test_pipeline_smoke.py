@@ -85,6 +85,7 @@ def _generate_dataset(
     outlier_vol: Path,
     tilt_series: bool = False,
     n_images: int | None = None,
+    premultiplied_ctf: bool = False,
 ) -> Path:
     """Generate a minimal synthetic SPA or cryo-ET dataset."""
     dataset_dir = output_dir / "test_dataset"
@@ -112,6 +113,8 @@ def _generate_dataset(
     ]
     if tilt_series:
         make_cmd += ["--tilt-series"]
+    if premultiplied_ctf:
+        make_cmd += ["--premultiplied-ctf"]
     _run(make_cmd)
     return dataset_dir
 
@@ -320,7 +323,7 @@ def test_pipeline_cryo_et_premultiplied_ctf_smoke(tmp_path):
     """
     output_dir = _smoke_output_dir(tmp_path, "smoke_et_premultiplied_ctf")
     outlier_vol = _make_outlier_vol(output_dir)
-    dataset_dir = _generate_dataset(output_dir, outlier_vol, tilt_series=True)
+    dataset_dir = _generate_dataset(output_dir, outlier_vol, tilt_series=True, premultiplied_ctf=True)
 
     star = dataset_dir / "particles.star"
     poses = dataset_dir / "poses.pkl"
@@ -379,7 +382,7 @@ def test_pipeline_cryo_et_radial_per_tilt_premultiplied_ctf_smoke(tmp_path):
     """
     output_dir = _smoke_output_dir(tmp_path, "smoke_et_rpt_pctf")
     outlier_vol = _make_outlier_vol(output_dir)
-    dataset_dir = _generate_dataset(output_dir, outlier_vol, tilt_series=True)
+    dataset_dir = _generate_dataset(output_dir, outlier_vol, tilt_series=True, premultiplied_ctf=True)
 
     star = dataset_dir / "particles.star"
     poses = dataset_dir / "poses.pkl"
@@ -505,6 +508,7 @@ def _generate_gpu_dataset(
     output_dir: Path,
     outlier_vol: Path,
     tilt_series: bool = False,
+    premultiplied_ctf: bool = False,
 ) -> Path:
     dataset_dir = output_dir / "test_dataset"
     dataset_dir.mkdir(parents=True, exist_ok=True)
@@ -528,6 +532,8 @@ def _generate_gpu_dataset(
     ]
     if tilt_series:
         make_cmd += ["--tilt-series"]
+    if premultiplied_ctf:
+        make_cmd += ["--premultiplied-ctf"]
     _run(make_cmd, env=_gpu_env())
     return dataset_dir
 
@@ -594,7 +600,7 @@ def test_pipeline_cryo_et_gpu(tmp_path):
     """Cryo-ET pipeline on GPU with a reasonably sized dataset (270 images, grid=64)."""
     output_dir = _smoke_output_dir(tmp_path, "gpu_cryo_et")
     outlier_vol = _make_gpu_outlier_vol(output_dir)
-    dataset_dir = _generate_gpu_dataset(output_dir, outlier_vol, tilt_series=True)
+    dataset_dir = _generate_gpu_dataset(output_dir, outlier_vol, tilt_series=True, premultiplied_ctf=True)
 
     star = dataset_dir / "particles.star"
     poses = dataset_dir / "poses.pkl"
