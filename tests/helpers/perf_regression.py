@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 WALL_TIME_TOL = 0.10  # 10% slower
 GPU_MEMORY_TOL = 0.10  # 10% more GPU memory
 CPU_MEMORY_TOL = 0.10  # 10% more CPU memory
+WALL_TIME_MIN_DELTA_S = 0.0  # and at least this many seconds slower
 
 _TRACKED_GPU_PEAK_LOCK = threading.Lock()
 _TRACKED_GPU_PEAK_BYTES = 0
@@ -351,6 +352,54 @@ def load_perf_baseline(path: str, gpu_name: str | None = None) -> dict | None:
     return multi.get(gpu_name)
 
 
+def metric_changes(
+    cur_stage: dict,
+    bl_stage: dict,
+    wall_tol: float = WALL_TIME_TOL,
+    gpu_tol: float = GPU_MEMORY_TOL,
+    cpu_tol: float = CPU_MEMORY_TOL,
+) -> list[dict]:
+    """Compare one stage with its baseline, metric by metric.
+
+    Returns one dict per metric the baseline holds: ``metric`` (``wall_time``, ``GPU memory`` or
+    ``CPU memory``), ``unit``, ``baseline``, ``current`` (None if this run has no value),
+    ``change`` (relative, None if not comparable) and ``regressed``.
+
+    A metric is flagged when it grew by more than its tolerance. Wall time must also have grown by
+    more than ``WALL_TIME_MIN_DELTA_S`` seconds, because a stage of a few seconds varies by more
+    than the relative tolerance from run to run. Memory is compared only when the baseline is
+    large enough to mean something (0.1 GB on the GPU, 0.5 GB on the CPU).
+    """
+    specs = [
+        ("wall_time", "wall_seconds", "s", wall_tol, 0.0, WALL_TIME_MIN_DELTA_S),
+        ("GPU memory", "peak_gpu_memory_gb", "GB", gpu_tol, 0.1, 0.0),
+        ("CPU memory", "peak_cpu_memory_gb", "GB", cpu_tol, 0.5, 0.0),
+    ]
+    changes = []
+    for metric, key, unit, tol, min_baseline, min_delta in specs:
+        baseline = bl_stage.get(key)
+        if baseline is None:
+            continue
+        current = cur_stage.get(key)
+        change = None
+        regressed = False
+        if current is not None and baseline > 0:
+            change = (current - baseline) / baseline
+            regressed = baseline > min_baseline and change > tol and (current - baseline) > min_delta
+        changes.append(
+            {
+                "metric": metric,
+                "unit": unit,
+                "tolerance": tol,
+                "baseline": baseline,
+                "current": current,
+                "change": change,
+                "regressed": regressed,
+            }
+        )
+    return changes
+
+
 def compare_perf(
     current: dict,
     baseline: dict,
@@ -361,7 +410,7 @@ def compare_perf(
     """Compare current perf against baseline, return list of warnings.
 
     Only compares if hardware matches (same GPU).  Returns empty list if
-    no regressions detected.
+    no regressions detected.  The rule is in ``metric_changes``.
     """
     warns = []
 
@@ -376,37 +425,11 @@ def compare_perf(
         if not isinstance(cur_s, dict) or not isinstance(bl_s, dict):
             continue
 
-        # Wall time
-        cur_wall = cur_s.get("wall_seconds", 0)
-        bl_wall = bl_s.get("wall_seconds", 0)
-        if bl_wall > 0:
-            wall_delta = (cur_wall - bl_wall) / bl_wall
-            if wall_delta > wall_tol:
+        for c in metric_changes(cur_s, bl_s, wall_tol, gpu_tol, cpu_tol):
+            if c["regressed"]:
                 warns.append(
-                    f"{stage_name}: wall_time {cur_wall:.1f}s vs {bl_wall:.1f}s "
-                    f"(+{wall_delta * 100:.0f}%, threshold {wall_tol * 100:.0f}%)"
-                )
-
-        # GPU memory
-        cur_gpu = cur_s.get("peak_gpu_memory_gb", 0)
-        bl_gpu = bl_s.get("peak_gpu_memory_gb", 0)
-        if bl_gpu > 0.1:  # only compare if baseline used meaningful GPU
-            gpu_delta = (cur_gpu - bl_gpu) / bl_gpu
-            if gpu_delta > gpu_tol:
-                warns.append(
-                    f"{stage_name}: GPU memory {cur_gpu:.1f}GB vs {bl_gpu:.1f}GB "
-                    f"(+{gpu_delta * 100:.0f}%, threshold {gpu_tol * 100:.0f}%)"
-                )
-
-        # CPU memory
-        cur_cpu = cur_s.get("peak_cpu_memory_gb", 0)
-        bl_cpu = bl_s.get("peak_cpu_memory_gb", 0)
-        if bl_cpu > 0.5:  # only compare if baseline used meaningful CPU
-            cpu_delta = (cur_cpu - bl_cpu) / bl_cpu
-            if cpu_delta > cpu_tol:
-                warns.append(
-                    f"{stage_name}: CPU memory {cur_cpu:.1f}GB vs {bl_cpu:.1f}GB "
-                    f"(+{cpu_delta * 100:.0f}%, threshold {cpu_tol * 100:.0f}%)"
+                    f"{stage_name}: {c['metric']} {c['current']:.1f}{c['unit']} vs {c['baseline']:.1f}{c['unit']} "
+                    f"(+{c['change'] * 100:.0f}%, threshold {c['tolerance'] * 100:.0f}%)"
                 )
 
     return warns
@@ -474,3 +497,63 @@ def check_perf_regression(current: dict, baseline_path: str, test_name: str = ""
         warnings.warn(msg, stacklevel=2)
     else:
         print(f"  Perf OK (within {WALL_TIME_TOL * 100:.0f}% of baseline)")
+
+
+def load_perf_records(record_dirs) -> list[dict]:
+    """Read every record ``write_perf_record`` wrote under the given directories, oldest first."""
+    found = []
+    for record_dir in record_dirs:
+        for path in Path(record_dir).rglob("perf__*.json"):
+            with open(path) as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or "baseline" not in data or "record" not in data:
+                continue
+            found.append({**data, "path": str(path), "mtime": path.stat().st_mtime})
+    return sorted(found, key=lambda r: (r["mtime"], r["path"]))
+
+
+def _record_stages(record: dict) -> dict:
+    return {k: v for k, v in record.get("stages", {}).items() if isinstance(v, dict)}
+
+
+def group_perf_records(records: list[dict]) -> dict:
+    """Group records as ``{baseline file: {gpu name: [record, ...]}}``, keeping their order."""
+    grouped: dict = {}
+    for entry in records:
+        gpu_name = entry["record"].get("hardware", {}).get("gpu_name", "unknown")
+        grouped.setdefault(entry["baseline"], {}).setdefault(gpu_name, []).append(entry["record"])
+    return grouped
+
+
+def median_perf_record(records: list[dict]) -> dict:
+    """One baseline entry from the records of several runs on one GPU model.
+
+    Each stage gets the median of its wall time and of its two memory peaks over the runs that
+    hold it, with the number of runs and the range of the wall time, so a reader can see how much
+    the baseline itself varies. The hardware block lists every host the runs used.
+    """
+    import statistics
+
+    stage_values: dict = {}
+    for record in records:
+        for name, stage in _record_stages(record).items():
+            stage_values.setdefault(name, []).append(stage)
+    stages = {}
+    for name, values in stage_values.items():
+        walls = [v.get("wall_seconds", 0) for v in values]
+        stages[name] = {
+            "wall_seconds": round(statistics.median(walls), 2),
+            "peak_cpu_memory_gb": round(statistics.median(v.get("peak_cpu_memory_gb", 0) for v in values), 3),
+            "peak_gpu_memory_gb": round(statistics.median(v.get("peak_gpu_memory_gb", 0) for v in values), 3),
+            "n_runs": len(values),
+            "wall_seconds_min": round(min(walls), 2),
+            "wall_seconds_max": round(max(walls), 2),
+        }
+    last = records[-1]
+    hosts = sorted({r.get("hardware", {}).get("hostname", "unknown") for r in records})
+    return {
+        "hardware": {**last.get("hardware", {}), "hostname": ",".join(hosts)},
+        "code_version": ",".join(sorted({str(r.get("code_version", "unknown")) for r in records})),
+        "package_versions": last.get("package_versions", {}),
+        "stages": stages,
+    }

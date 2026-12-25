@@ -31,6 +31,9 @@ fi
 mkdir -p "$SLURMO_DIR" "$RESULTS_DIR" "$RUNTIME_ROOT"
 
 TAG="parallel_$(date +%Y%m%d_%H%M%S)_${RANDOM}"
+# Every performance check of this run writes its record here. The summary job tabulates them
+# against the baselines, and scripts/update_perf_baselines.py turns several runs into baselines.
+PERF_RECORD_DIR="${RESULTS_DIR}/perf_records/${TAG}"
 
 # ---------------------------------------------------------------------------
 # Define test groups using parallel arrays (avoids IFS/delimiter issues).
@@ -184,6 +187,7 @@ export MPLCONFIGDIR="\$TMPDIR/matplotlib" XDG_CACHE_HOME="\$TMPDIR/cache"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 JAX_PLATFORMS=cuda,cpu
 unset PYTHONPATH PYTHONHOME CONDA_PREFIX VIRTUAL_ENV JAX_PLATFORM_NAME
 unset PERF_OVERWRITE_BASELINE CS_REGR_REGENERATE_BASELINE LONG_METRICS_WRITE_BASELINE
+export RECOVAR_PERF_RECORD_DIR="${PERF_RECORD_DIR}"
 
 PIXI_PY="${PIXI_PY}"
 export PATH="\$(dirname "\$PIXI_PY"):\$PATH"
@@ -241,6 +245,9 @@ cd ${WORKDIR}
 export PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES='' JAX_PLATFORMS=cpu
 unset PYTHONPATH PYTHONHOME CONDA_PREFIX VIRTUAL_ENV
 
+# Quality and performance tables for the PR description (they never fail the job).
+"${PIXI_PY}" scripts/extract_regression_tables.py "${RUNTIME_ROOT}" "${PERF_RECORD_DIR}" || true
+
 "${PIXI_PY}" scripts/summarize_test_results.py ${XML_FILES[*]}
 EOF
 
@@ -254,6 +261,7 @@ echo "  Groups:   ${#G_NAMES[@]}"
 echo "  Job IDs:  ${JOB_IDS[*]}"
 echo "  Summary:  job ${SUM_JID} (runs after all groups finish)"
 echo "  Results:  ${RESULTS_DIR}/${TAG}_*.xml"
+echo "  Perf:     ${PERF_RECORD_DIR}"
 echo ""
 echo "Monitor: squeue -u \$USER -j ${DEPS},${SUM_JID}"
 echo "Summary log: ${SLURMO_DIR}/recovar-summary-${SUM_JID}.out"
