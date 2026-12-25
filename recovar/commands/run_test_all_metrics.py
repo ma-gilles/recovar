@@ -5,16 +5,14 @@ import math
 import os
 import pickle
 import sys
-import time
 from pathlib import Path
 
 import jax
 import matplotlib.pyplot as plt
 import numpy as np
-import psutil
 
 import recovar.core.fourier_transform_utils as fourier_transform_utils
-from recovar import utils
+from recovar import perf_tracking, utils
 from recovar.commands import compute_state, pipeline
 from recovar.output import metrics, output, plot_utils
 from recovar.simulation import simulator, synthetic_dataset
@@ -89,59 +87,9 @@ def _gpu_name():
     return "cpu"
 
 
-def _perf_snapshot():
-    """Capture a wall-clock + memory snapshot.
-
-    Returns a dict with:
-    - wall_time: time.monotonic() value
-    - cpu_rss_bytes: current process RSS
-    - gpu_bytes_in_use: JAX bytes currently allocated (or 0)
-    - gpu_peak_bytes: JAX peak_bytes_in_use (cumulative, or 0)
-    """
-    snap = {
-        "wall_time": time.monotonic(),
-        "cpu_rss_bytes": psutil.Process(os.getpid()).memory_info().rss,
-        "gpu_bytes_in_use": 0,
-        "gpu_peak_bytes": 0,
-    }
-    try:
-        stats = jax.local_devices()[0].memory_stats()
-        if stats:
-            snap["gpu_bytes_in_use"] = stats.get("bytes_in_use", 0)
-            snap["gpu_peak_bytes"] = stats.get("peak_bytes_in_use", 0)
-    except Exception:
-        pass
-    return snap
-
-
-def _stage_perf(before, after):
-    """Compute per-stage performance from two snapshots.
-
-    GPU peak during stage: JAX's ``peak_bytes_in_use`` is cumulative and
-    cannot be reset.  We use the following heuristic:
-
-    - If the global peak *increased* during this stage
-      (``after.gpu_peak > before.gpu_peak``), the new peak happened during
-      this stage: ``stage_peak = after.gpu_peak``.
-    - Otherwise the peak was set by an earlier stage, so our best estimate
-      is ``max(before.gpu_in_use, after.gpu_in_use)`` — the higher of the
-      two endpoint measurements.
-
-    This gives the absolute peak GPU allocation (not delta) attributable
-    to the stage.  ``peak_gpu_memory_gb`` is therefore comparable across
-    stages and across runs.
-    """
-    wall = after["wall_time"] - before["wall_time"]
-    cpu_peak_bytes = max(before["cpu_rss_bytes"], after["cpu_rss_bytes"])
-    if after["gpu_peak_bytes"] > before["gpu_peak_bytes"]:
-        gpu_stage_peak = after["gpu_peak_bytes"]
-    else:
-        gpu_stage_peak = max(before["gpu_bytes_in_use"], after["gpu_bytes_in_use"])
-    return {
-        "wall_seconds": round(wall, 2),
-        "peak_cpu_memory_gb": round(cpu_peak_bytes / 1e9, 3),
-        "peak_gpu_memory_gb": round(gpu_stage_peak / 1e9, 3),
-    }
+# One implementation, shared with the performance checks of the tests (recovar/perf_tracking.py).
+_perf_snapshot = perf_tracking.perf_snapshot
+_stage_perf = perf_tracking.stage_perf
 
 
 # ---------------------------------------------------------------------------

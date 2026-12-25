@@ -3,6 +3,10 @@
 Saves timing, GPU memory, hardware info, and code version to separate
 perf baseline files.  Tests WARN (not fail) on performance regressions.
 
+The measuring itself (``perf_snapshot``, ``stage_perf``, ``run_tracked_subprocess``) is in
+``recovar/perf_tracking.py``, which says what each number means; this module holds the
+records, the baselines and the comparison.
+
 Quality baselines (all_scores*.json) are from OLD code and never auto-updated.
 Perf baselines (perf_baseline*.json) are from NEW code and can be regenerated.
 """
@@ -13,11 +17,11 @@ import os
 import platform
 import re
 import subprocess
-import threading
 import time
 import warnings
-from collections.abc import Mapping
 from pathlib import Path
+
+from recovar.perf_tracking import perf_snapshot, run_tracked_subprocess, stage_perf  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -26,10 +30,6 @@ WALL_TIME_TOL = 0.10  # 10% slower
 GPU_MEMORY_TOL = 0.10  # 10% more GPU memory
 CPU_MEMORY_TOL = 0.10  # 10% more CPU memory
 WALL_TIME_MIN_DELTA_S = 0.0  # and at least this many seconds slower
-
-_TRACKED_GPU_PEAK_LOCK = threading.Lock()
-_TRACKED_GPU_PEAK_BYTES = 0
-_TRACKED_CPU_PEAK_BYTES = 0
 
 # Directory that receives one JSON file per performance check (see ``write_perf_record``).
 PERF_RECORD_DIR_ENV = "RECOVAR_PERF_RECORD_DIR"
@@ -79,199 +79,6 @@ def get_hardware_info():
         "gpu_name": get_gpu_name(),
         "cpu": platform.processor() or platform.machine(),
         "hostname": platform.node(),
-    }
-
-
-def _parse_visible_gpu_indices(env: Mapping[str, str] | None = None) -> list[int] | None:
-    env = os.environ if env is None else env
-    raw = env.get("CUDA_VISIBLE_DEVICES") or env.get("NVIDIA_VISIBLE_DEVICES")
-    if not raw:
-        return None
-
-    visible = []
-    for token in raw.split(","):
-        token = token.strip()
-        if not token:
-            continue
-        if token.lower() in {"none", "void"}:
-            return []
-        if not token.isdigit():
-            return None
-        visible.append(int(token))
-    return visible
-
-
-def _read_nvidia_smi_gpu_bytes(env: Mapping[str, str] | None = None) -> int:
-    """Return max visible-GPU memory in bytes from ``nvidia-smi``."""
-    try:
-        result = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,memory.used",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except Exception:
-        return 0
-
-    if result.returncode != 0:
-        return 0
-
-    visible = _parse_visible_gpu_indices(env)
-    gpu_mib = []
-    for line in result.stdout.strip().splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) != 2:
-            continue
-        try:
-            gpu_idx = int(parts[0])
-            mem_mib = int(parts[1])
-        except ValueError:
-            continue
-        if visible is None or gpu_idx in visible:
-            gpu_mib.append(mem_mib)
-
-    if not gpu_mib:
-        return 0
-    return max(gpu_mib) * 1024 * 1024
-
-
-def _record_tracked_gpu_peak_bytes(peak_bytes: int) -> None:
-    peak_bytes = int(peak_bytes or 0)
-    with _TRACKED_GPU_PEAK_LOCK:
-        global _TRACKED_GPU_PEAK_BYTES
-        _TRACKED_GPU_PEAK_BYTES = max(_TRACKED_GPU_PEAK_BYTES, peak_bytes)
-
-
-def _consume_tracked_gpu_peak_bytes(current_bytes: int) -> int:
-    current_bytes = int(current_bytes or 0)
-    with _TRACKED_GPU_PEAK_LOCK:
-        global _TRACKED_GPU_PEAK_BYTES
-        peak_bytes = max(_TRACKED_GPU_PEAK_BYTES, current_bytes)
-        _TRACKED_GPU_PEAK_BYTES = current_bytes
-    return peak_bytes
-
-
-def _read_children_rss_bytes() -> int:
-    """Resident memory of every live descendant of this process, in bytes."""
-    try:
-        import psutil
-
-        children = psutil.Process(os.getpid()).children(recursive=True)
-    except Exception:
-        return 0
-    total = 0
-    for child in children:
-        try:
-            total += child.memory_info().rss
-        except Exception:  # the child exited between the listing and the read
-            continue
-    return total
-
-
-def _record_tracked_cpu_peak_bytes(peak_bytes: int) -> None:
-    peak_bytes = int(peak_bytes or 0)
-    with _TRACKED_GPU_PEAK_LOCK:
-        global _TRACKED_CPU_PEAK_BYTES
-        _TRACKED_CPU_PEAK_BYTES = max(_TRACKED_CPU_PEAK_BYTES, peak_bytes)
-
-
-def _consume_tracked_cpu_peak_bytes() -> int:
-    with _TRACKED_GPU_PEAK_LOCK:
-        global _TRACKED_CPU_PEAK_BYTES
-        peak_bytes = _TRACKED_CPU_PEAK_BYTES
-        _TRACKED_CPU_PEAK_BYTES = 0
-    return peak_bytes
-
-
-def run_tracked_subprocess(*popenargs, poll_interval_s: float = 0.2, **kwargs):
-    """Run ``subprocess.run`` while polling the memory of the child stage.
-
-    Two peaks are recorded for the next ``perf_snapshot``: the memory in use on the visible GPU
-    (``nvidia-smi``, so the allocator pool of the child, not the bytes it has handed out), and the
-    resident memory of the child process tree. Without the second one a stage that runs in a
-    subprocess would report the memory of the test process only.
-    """
-    env = kwargs.get("env")
-    stop_event = threading.Event()
-    peak_holder = {"bytes": _read_nvidia_smi_gpu_bytes(env), "cpu_bytes": 0}
-
-    def _poll_usage():
-        while not stop_event.wait(poll_interval_s):
-            peak_holder["bytes"] = max(peak_holder["bytes"], _read_nvidia_smi_gpu_bytes(env))
-            peak_holder["cpu_bytes"] = max(peak_holder["cpu_bytes"], _read_children_rss_bytes())
-
-    poll_thread = threading.Thread(target=_poll_usage, daemon=True)
-    poll_thread.start()
-    try:
-        result = subprocess.run(*popenargs, **kwargs)
-    finally:
-        stop_event.set()
-        poll_thread.join(timeout=max(1.0, 2 * poll_interval_s))
-        peak_holder["bytes"] = max(peak_holder["bytes"], _read_nvidia_smi_gpu_bytes(env))
-        _record_tracked_gpu_peak_bytes(peak_holder["bytes"])
-        _record_tracked_cpu_peak_bytes(peak_holder["cpu_bytes"])
-
-    setattr(result, "gpu_peak_bytes", peak_holder["bytes"])
-    setattr(result, "cpu_peak_bytes", peak_holder["cpu_bytes"])
-    return result
-
-
-def perf_snapshot():
-    """Capture wall-clock + memory snapshot.
-
-    Includes child process memory (important when tests run pipelines
-    as subprocesses via subprocess.run).
-    """
-    import psutil
-
-    proc = psutil.Process(os.getpid())
-    # Include children (subprocess.run spawns child processes)
-    try:
-        children_rss = sum(c.memory_info().rss for c in proc.children(recursive=True))
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
-        children_rss = 0
-    snap = {
-        "wall_time": time.monotonic(),
-        "cpu_rss_bytes": proc.memory_info().rss + children_rss,
-        "gpu_bytes_in_use": 0,
-        "gpu_peak_bytes": 0,
-    }
-    try:
-        import jax
-
-        stats = jax.local_devices()[0].memory_stats()
-        if stats:
-            snap["gpu_bytes_in_use"] = stats.get("bytes_in_use", 0)
-            snap["gpu_peak_bytes"] = stats.get("peak_bytes_in_use", 0)
-    except Exception:
-        pass
-    # Also try nvidia-smi for GPU memory (works across processes)
-    if snap["gpu_bytes_in_use"] == 0:
-        snap["gpu_bytes_in_use"] = _read_nvidia_smi_gpu_bytes()
-        snap["gpu_peak_bytes"] = max(snap["gpu_peak_bytes"], snap["gpu_bytes_in_use"])
-    snap["tracked_gpu_peak_bytes"] = _consume_tracked_gpu_peak_bytes(snap["gpu_bytes_in_use"])
-    snap["tracked_cpu_peak_bytes"] = _consume_tracked_cpu_peak_bytes()
-    return snap
-
-
-def stage_perf(before, after, name=""):
-    """Compute per-stage performance from two snapshots."""
-    wall = after["wall_time"] - before["wall_time"]
-    # The test process at the two ends of the stage, plus the peak of the subprocesses it ran.
-    cpu_peak = max(before["cpu_rss_bytes"], after["cpu_rss_bytes"]) + after.get("tracked_cpu_peak_bytes", 0)
-    if after["gpu_peak_bytes"] > before["gpu_peak_bytes"]:
-        gpu_peak = after["gpu_peak_bytes"]
-    else:
-        gpu_peak = max(before["gpu_bytes_in_use"], after["gpu_bytes_in_use"])
-    gpu_peak = max(gpu_peak, after.get("tracked_gpu_peak_bytes", 0))
-    return {
-        "wall_seconds": round(wall, 2),
-        "peak_cpu_memory_gb": round(cpu_peak / 1e9, 3),
-        "peak_gpu_memory_gb": round(gpu_peak / 1e9, 3),
     }
 
 
@@ -549,6 +356,9 @@ def median_perf_record(records: list[dict]) -> dict:
             "wall_seconds_min": round(min(walls), 2),
             "wall_seconds_max": round(max(walls), 2),
         }
+        reserved = [v["peak_gpu_reserved_gb"] for v in values if "peak_gpu_reserved_gb" in v]
+        if reserved:
+            stages[name]["peak_gpu_reserved_gb"] = round(statistics.median(reserved), 3)
     last = records[-1]
     hosts = sorted({r.get("hardware", {}).get("hostname", "unknown") for r in records})
     return {
