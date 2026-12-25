@@ -11,11 +11,13 @@ import json
 import logging
 import os
 import platform
+import re
 import subprocess
 import threading
 import time
 import warnings
 from collections.abc import Mapping
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,11 @@ CPU_MEMORY_TOL = 0.10  # 10% more CPU memory
 
 _TRACKED_GPU_PEAK_LOCK = threading.Lock()
 _TRACKED_GPU_PEAK_BYTES = 0
+_TRACKED_CPU_PEAK_BYTES = 0
+
+# Directory that receives one JSON file per performance check (see ``write_perf_record``).
+PERF_RECORD_DIR_ENV = "RECOVAR_PERF_RECORD_DIR"
+_BASELINE_ROOT = Path(__file__).resolve().parents[1] / "baselines"
 
 
 def get_code_version():
@@ -147,17 +154,56 @@ def _consume_tracked_gpu_peak_bytes(current_bytes: int) -> int:
     return peak_bytes
 
 
+def _read_children_rss_bytes() -> int:
+    """Resident memory of every live descendant of this process, in bytes."""
+    try:
+        import psutil
+
+        children = psutil.Process(os.getpid()).children(recursive=True)
+    except Exception:
+        return 0
+    total = 0
+    for child in children:
+        try:
+            total += child.memory_info().rss
+        except Exception:  # the child exited between the listing and the read
+            continue
+    return total
+
+
+def _record_tracked_cpu_peak_bytes(peak_bytes: int) -> None:
+    peak_bytes = int(peak_bytes or 0)
+    with _TRACKED_GPU_PEAK_LOCK:
+        global _TRACKED_CPU_PEAK_BYTES
+        _TRACKED_CPU_PEAK_BYTES = max(_TRACKED_CPU_PEAK_BYTES, peak_bytes)
+
+
+def _consume_tracked_cpu_peak_bytes() -> int:
+    with _TRACKED_GPU_PEAK_LOCK:
+        global _TRACKED_CPU_PEAK_BYTES
+        peak_bytes = _TRACKED_CPU_PEAK_BYTES
+        _TRACKED_CPU_PEAK_BYTES = 0
+    return peak_bytes
+
+
 def run_tracked_subprocess(*popenargs, poll_interval_s: float = 0.2, **kwargs):
-    """Run ``subprocess.run`` while polling GPU memory for the child stage."""
+    """Run ``subprocess.run`` while polling the memory of the child stage.
+
+    Two peaks are recorded for the next ``perf_snapshot``: the memory in use on the visible GPU
+    (``nvidia-smi``, so the allocator pool of the child, not the bytes it has handed out), and the
+    resident memory of the child process tree. Without the second one a stage that runs in a
+    subprocess would report the memory of the test process only.
+    """
     env = kwargs.get("env")
     stop_event = threading.Event()
-    peak_holder = {"bytes": _read_nvidia_smi_gpu_bytes(env)}
+    peak_holder = {"bytes": _read_nvidia_smi_gpu_bytes(env), "cpu_bytes": 0}
 
-    def _poll_gpu_usage():
+    def _poll_usage():
         while not stop_event.wait(poll_interval_s):
             peak_holder["bytes"] = max(peak_holder["bytes"], _read_nvidia_smi_gpu_bytes(env))
+            peak_holder["cpu_bytes"] = max(peak_holder["cpu_bytes"], _read_children_rss_bytes())
 
-    poll_thread = threading.Thread(target=_poll_gpu_usage, daemon=True)
+    poll_thread = threading.Thread(target=_poll_usage, daemon=True)
     poll_thread.start()
     try:
         result = subprocess.run(*popenargs, **kwargs)
@@ -166,8 +212,10 @@ def run_tracked_subprocess(*popenargs, poll_interval_s: float = 0.2, **kwargs):
         poll_thread.join(timeout=max(1.0, 2 * poll_interval_s))
         peak_holder["bytes"] = max(peak_holder["bytes"], _read_nvidia_smi_gpu_bytes(env))
         _record_tracked_gpu_peak_bytes(peak_holder["bytes"])
+        _record_tracked_cpu_peak_bytes(peak_holder["cpu_bytes"])
 
     setattr(result, "gpu_peak_bytes", peak_holder["bytes"])
+    setattr(result, "cpu_peak_bytes", peak_holder["cpu_bytes"])
     return result
 
 
@@ -205,13 +253,15 @@ def perf_snapshot():
         snap["gpu_bytes_in_use"] = _read_nvidia_smi_gpu_bytes()
         snap["gpu_peak_bytes"] = max(snap["gpu_peak_bytes"], snap["gpu_bytes_in_use"])
     snap["tracked_gpu_peak_bytes"] = _consume_tracked_gpu_peak_bytes(snap["gpu_bytes_in_use"])
+    snap["tracked_cpu_peak_bytes"] = _consume_tracked_cpu_peak_bytes()
     return snap
 
 
 def stage_perf(before, after, name=""):
     """Compute per-stage performance from two snapshots."""
     wall = after["wall_time"] - before["wall_time"]
-    cpu_peak = max(before["cpu_rss_bytes"], after["cpu_rss_bytes"])
+    # The test process at the two ends of the stage, plus the peak of the subprocesses it ran.
+    cpu_peak = max(before["cpu_rss_bytes"], after["cpu_rss_bytes"]) + after.get("tracked_cpu_peak_bytes", 0)
     if after["gpu_peak_bytes"] > before["gpu_peak_bytes"]:
         gpu_peak = after["gpu_peak_bytes"]
     else:
@@ -248,15 +298,17 @@ def save_perf_baseline(perf_record: dict, path: str):
     """Save perf record to multi-hardware JSON file.
 
     The file is a dict keyed by gpu_name.  Existing entries for other
-    hardware are preserved; only the current hardware's entry is
-    written/overwritten.
+    hardware are preserved.  The entry of the current hardware is replaced,
+    except that stages it holds and this record does not are kept: several
+    tests can share one file, each writing its own stage.
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     gpu_name = perf_record.get("hardware", {}).get("gpu_name", "unknown")
 
     # Load existing multi-hardware file (or migrate old single-record format)
     existing = _load_multi_hw(path)
-    existing[gpu_name] = perf_record
+    kept_stages = existing.get(gpu_name, {}).get("stages", {})
+    existing[gpu_name] = {**perf_record, "stages": {**kept_stages, **perf_record.get("stages", {})}}
 
     with open(path, "w") as f:
         json.dump(existing, f, indent=2, default=str)
@@ -360,12 +412,36 @@ def compare_perf(
     return warns
 
 
+def write_perf_record(current: dict, baseline_path: str, test_name: str = "") -> str | None:
+    """Write this run's record under ``$RECOVAR_PERF_RECORD_DIR``, if that is set.
+
+    One file per performance check. ``scripts/extract_regression_tables.py`` tabulates these files
+    against the baselines, and ``scripts/update_perf_baselines.py`` turns the records of several
+    runs into new baselines. Returns the path written, or None.
+    """
+    record_dir = os.environ.get(PERF_RECORD_DIR_ENV)
+    if not record_dir:
+        return None
+    baseline = Path(baseline_path).resolve()
+    try:
+        baseline_rel = baseline.relative_to(_BASELINE_ROOT).as_posix()
+    except ValueError:
+        baseline_rel = baseline.name
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{baseline_rel.removesuffix('.json')}__{test_name}")
+    os.makedirs(record_dir, exist_ok=True)
+    path = os.path.join(record_dir, f"perf__{slug}__{os.getpid()}_{time.time_ns()}.json")
+    with open(path, "w") as f:
+        json.dump({"baseline": baseline_rel, "test_name": test_name, "record": current}, f, indent=2, default=str)
+    return path
+
+
 def check_perf_regression(current: dict, baseline_path: str, test_name: str = ""):
     """Compare perf against committed baseline and warn on regression.
 
     Set PERF_OVERWRITE_BASELINE=1 to explicitly write a baseline.
     """
     cur_gpu = current.get("hardware", {}).get("gpu_name", "unknown")
+    write_perf_record(current, baseline_path, test_name)
 
     overwrite = os.environ.get("PERF_OVERWRITE_BASELINE")
     if overwrite:
