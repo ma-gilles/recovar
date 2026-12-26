@@ -150,7 +150,12 @@ def test_run_tracked_subprocess_collects_the_report_of_a_real_child(monkeypatch)
     assert result.gpu_peak_bytes == 0
     assert result.gpu_reserved_peak_bytes == 5 * _GB
     assert not os.path.exists(seen["report_dir"])
-    assert perf_tracking._take_child_peaks() == {"gpu": 0, "cpu": result.cpu_peak_bytes, "gpu_reserved": 5 * _GB}
+    assert result.tree_cpu_peak_bytes > result.cpu_peak_bytes
+    assert perf_tracking._take_child_peaks() == {
+        "gpu": 0,
+        "cpu": result.tree_cpu_peak_bytes,
+        "gpu_reserved": 5 * _GB,
+    }
 
 
 def test_run_tracked_subprocess_passes_the_reports_on_when_it_is_tracked_itself(tmp_path, monkeypatch):
@@ -173,9 +178,50 @@ def test_run_tracked_subprocess_passes_the_reports_on_when_it_is_tracked_itself(
     result = perf_tracking.run_tracked_subprocess(["a-command"])
 
     assert result.gpu_peak_bytes == 31 * _GB
+    assert result.cpu_peak_bytes == 9 * _GB
     (passed_on,) = perf_tracking.read_exit_reports(str(outer_dir))
     assert (passed_on["pid"], passed_on["gpu_peak_bytes"], passed_on["cpu_peak_rss_bytes"]) == (4242, 31 * _GB, 9 * _GB)
     perf_tracking._take_child_peaks()
+
+
+def test_peak_of_a_process_and_the_child_it_waits_for_is_their_sum(tmp_path, monkeypatch):
+    """The waiting process keeps its memory while the child runs, and reports the sum when it exits."""
+    monkeypatch.setattr(perf_tracking, "read_nvidia_smi_gpu_bytes", lambda env=None: 0)
+    monkeypatch.setattr(perf_tracking, "process_rss_bytes", lambda: 13 * _GB)
+    monkeypatch.setattr(
+        perf_tracking, "jax_memory_stats", lambda: {"bytes_in_use": 2 * _GB, "peak_bytes_in_use": 5 * _GB}
+    )
+    monkeypatch.setitem(perf_tracking._TREE_PEAK, "cpu", 0)
+    monkeypatch.setitem(perf_tracking._TREE_PEAK, "gpu", 0)
+
+    def _run(*_args, **kwargs):
+        inner_dir = kwargs["env"][perf_tracking.PERF_REPORT_DIR_ENV]
+        # The child itself waited for a grandchild: its tree peaks are above its own peaks.
+        report = {
+            "pid": 4243,
+            "gpu_peak_bytes": 4 * _GB,
+            "tree_gpu_peak_bytes": 40 * _GB,
+            "cpu_peak_rss_bytes": 20 * _GB,
+            "tree_peak_rss_bytes": 74 * _GB,
+        }
+        with open(os.path.join(inner_dir, "4243.json"), "w") as f:
+            json.dump(report, f)
+        return subprocess.CompletedProcess(args=[], returncode=0)
+
+    monkeypatch.setattr(perf_tracking.subprocess, "run", _run)
+    perf_tracking._take_child_peaks()
+
+    result = perf_tracking.run_tracked_subprocess(["a-command"])
+
+    assert (result.cpu_peak_bytes, result.tree_cpu_peak_bytes) == (74 * _GB, 87 * _GB)
+    assert (result.gpu_peak_bytes, result.tree_gpu_peak_bytes) == (40 * _GB, 42 * _GB)
+    peaks = perf_tracking._take_child_peaks()
+    assert (peaks["cpu"], peaks["gpu"]) == (87 * _GB, 42 * _GB)
+    perf_tracking._write_exit_report(str(tmp_path / "reports"))
+    (report,) = perf_tracking.read_exit_reports(str(tmp_path / "reports"))
+    assert (report["tree_peak_rss_bytes"], report["tree_gpu_peak_bytes"]) == (87 * _GB, 42 * _GB)
+    assert report["cpu_peak_rss_bytes"] < 87 * _GB
+    assert report["gpu_peak_bytes"] == 5 * _GB
 
 
 def test_exit_report_of_a_child_that_fails(tmp_path):

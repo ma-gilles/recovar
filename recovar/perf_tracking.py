@@ -141,6 +141,16 @@ def _record_child_peaks(gpu: int = 0, cpu: int = 0, gpu_reserved: int = 0) -> No
         _CHILD_PEAKS["gpu_reserved"] = max(_CHILD_PEAKS["gpu_reserved"], int(gpu_reserved or 0))
 
 
+# Highest memory of this process together with a subprocess it waited for.
+_TREE_PEAK = {"cpu": 0, "gpu": 0}
+
+
+def _note_tree_peak(cpu: int, gpu: int) -> None:
+    with _CHILD_LOCK:
+        _TREE_PEAK["cpu"] = max(_TREE_PEAK["cpu"], int(cpu or 0))
+        _TREE_PEAK["gpu"] = max(_TREE_PEAK["gpu"], int(gpu or 0))
+
+
 def _take_child_peaks() -> dict:
     with _CHILD_LOCK:
         peaks = dict(_CHILD_PEAKS)
@@ -157,8 +167,9 @@ def perf_snapshot() -> dict:
     - ``gpu_bytes_in_use``, ``gpu_peak_bytes``: the JAX allocator of this process, now and its
       peak since the process started (0 without a GPU backend)
     - ``sampled_cpu_peak_bytes``, ``sampled_gpu_peak_bytes``: peaks the sampling thread saw
-    - ``child_gpu_peak_bytes``, ``child_cpu_peak_bytes``, ``gpu_reserved_peak_bytes``: peaks of
-      the subprocesses ``run_tracked_subprocess`` ran
+    - ``child_gpu_peak_bytes``, ``child_cpu_peak_bytes``: highest memory of this process together
+      with a subprocess ``run_tracked_subprocess`` ran
+    - ``gpu_reserved_peak_bytes``: highest ``nvidia-smi`` reading of the card while one ran
     """
     _SAMPLER.ensure_started()
     stats = jax_memory_stats()
@@ -230,12 +241,17 @@ def _write_exit_report(report_dir: str) -> None:
     try:
         import resource
 
+        # Linux reports ru_maxrss in kilobytes.
+        own_cpu_peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+        own_gpu_peak = int(jax_memory_stats().get("peak_bytes_in_use", 0))
         report = {
             "pid": os.getpid(),
             "argv": [str(a) for a in sys.argv[:4]],
-            "gpu_peak_bytes": int(jax_memory_stats().get("peak_bytes_in_use", 0)),
-            # Linux reports ru_maxrss in kilobytes.
-            "cpu_peak_rss_bytes": int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024,
+            "gpu_peak_bytes": own_gpu_peak,
+            "cpu_peak_rss_bytes": own_cpu_peak,
+            # With the subprocesses this process waited for (see run_tracked_subprocess).
+            "tree_gpu_peak_bytes": max(own_gpu_peak, _TREE_PEAK["gpu"]),
+            "tree_peak_rss_bytes": max(own_cpu_peak, _TREE_PEAK["cpu"]),
         }
         os.makedirs(report_dir, exist_ok=True)
         tmp_path = os.path.join(report_dir, f".{os.getpid()}.tmp")
@@ -351,11 +367,19 @@ def run_tracked_subprocess(*popenargs, poll_interval_s: float = 1.0, **kwargs):
 
     The child (and its own Python children) report their allocator peak and peak resident memory
     at exit, through ``RECOVAR_PERF_REPORT_DIR``. The card is polled with ``nvidia-smi`` meanwhile
-    for the reserved memory. The result gains ``gpu_peak_bytes``, ``cpu_peak_bytes`` and
-    ``gpu_reserved_peak_bytes``. If this process is itself tracked, the reports are passed on.
+    for the reserved memory. The result gains ``gpu_peak_bytes``, ``cpu_peak_bytes``,
+    ``tree_gpu_peak_bytes``, ``tree_cpu_peak_bytes`` and ``gpu_reserved_peak_bytes``. If this
+    process is itself tracked, the reports are passed on.
+
+    The two ``tree`` peaks are the memory this process holds when the child starts plus the
+    child's peak: what the two needed together. This process only waits meanwhile, so its own
+    memory does not move, and the sum repeats from run to run. Sampling the process tree does not:
+    it read 81, 88 and 90 GB of resident memory for the same stage.
     """
     env = dict(kwargs.get("env") or os.environ)
     own_report_dir = os.environ.get(PERF_REPORT_DIR_ENV)
+    own_rss = process_rss_bytes()
+    own_gpu = int(jax_memory_stats().get("bytes_in_use", 0))
     report_dir = tempfile.mkdtemp(prefix="recovar_perf_")
     env[PERF_REPORT_DIR_ENV] = report_dir
     kwargs["env"] = env
@@ -370,7 +394,7 @@ def run_tracked_subprocess(*popenargs, poll_interval_s: float = 1.0, **kwargs):
 
     poll_thread = threading.Thread(target=_poll_reserved, daemon=True)
     poll_thread.start()
-    gpu_peak = cpu_peak = 0
+    gpu_peak = cpu_peak = tree_gpu_peak = tree_cpu_peak = 0
     try:
         result = subprocess.run(*popenargs, **kwargs)
     finally:
@@ -380,11 +404,16 @@ def run_tracked_subprocess(*popenargs, poll_interval_s: float = 1.0, **kwargs):
         shutil.rmtree(report_dir, ignore_errors=True)
         if own_report_dir:
             _forward_exit_reports(reports, own_report_dir)
-        gpu_peak = max((r.get("gpu_peak_bytes", 0) for r in reports), default=0)
-        cpu_peak = max((r.get("cpu_peak_rss_bytes", 0) for r in reports), default=0)
-        _record_child_peaks(gpu=gpu_peak, cpu=cpu_peak, gpu_reserved=reserved["bytes"])
+        gpu_peak = max((r.get("tree_gpu_peak_bytes", r.get("gpu_peak_bytes", 0)) for r in reports), default=0)
+        cpu_peak = max((r.get("tree_peak_rss_bytes", r.get("cpu_peak_rss_bytes", 0)) for r in reports), default=0)
+        tree_gpu_peak = own_gpu + gpu_peak if gpu_peak else 0
+        tree_cpu_peak = own_rss + cpu_peak if cpu_peak else 0
+        _note_tree_peak(cpu=tree_cpu_peak, gpu=tree_gpu_peak)
+        _record_child_peaks(gpu=tree_gpu_peak, cpu=tree_cpu_peak, gpu_reserved=reserved["bytes"])
 
     result.gpu_peak_bytes = gpu_peak
     result.cpu_peak_bytes = cpu_peak
+    result.tree_gpu_peak_bytes = tree_gpu_peak
+    result.tree_cpu_peak_bytes = tree_cpu_peak
     result.gpu_reserved_peak_bytes = reserved["bytes"]
     return result
