@@ -3,9 +3,9 @@
     "hardware": {
       "gpu_name": "NVIDIA A100-SXM4-80GB",
       "cpu": "x86_64",
-      "hostname": "della-l08g7"
+      "hostname": "della-l07g6,della-l08g1,della-l08g6,della-l09g3,della-l09g5,della-l09g6"
     },
-    "code_version": "ead10a9*",
+    "code_version": "0083a8f5f,c1d181ec5",
     "package_versions": {
       "jax": "0.9.0.1",
       "jaxlib": "0.9.0.1",
@@ -15,9 +15,13 @@
     },
     "stages": {
       "pipeline_spa_with_ind": {
-        "wall_seconds": 1052.2,
-        "peak_cpu_memory_gb": 1.449,
-        "peak_gpu_memory_gb": 0.454
+        "wall_seconds": 993.46,
+        "peak_cpu_memory_gb": 84.542,
+        "peak_gpu_memory_gb": 40.391,
+        "n_runs": 6,
+        "wall_seconds_min": 967.92,
+        "wall_seconds_max": 1066.06,
+        "peak_gpu_reserved_gb": 74.393
       }
     }
   },
@@ -25,9 +29,9 @@
     "hardware": {
       "gpu_name": "NVIDIA H100 80GB HBM3",
       "cpu": "x86_64",
-      "hostname": "della-h20g4"
+      "hostname": "della-h19g2,della-h20g1,della-h21g2"
     },
-    "code_version": "fce3b34*",
+    "code_version": "0083a8f5f,c1d181ec5",
     "package_versions": {
       "jax": "0.9.0.1",
       "jaxlib": "0.9.0.1",
@@ -37,9 +41,13 @@
     },
     "stages": {
       "pipeline_spa_with_ind": {
-        "wall_seconds": 865.73,
-        "peak_cpu_memory_gb": 1.473,
-        "peak_gpu_memory_gb": 0.586
+        "wall_seconds": 927.48,
+        "peak_cpu_memory_gb": 82.709,
+        "peak_gpu_memory_gb": 40.391,
+        "n_runs": 6,
+        "wall_seconds_min": 921.96,
+        "wall_seconds_max": 1144.5,
+        "peak_gpu_reserved_gb": 75.018
       }
     }
   }

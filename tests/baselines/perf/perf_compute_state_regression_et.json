@@ -3,9 +3,9 @@
     "hardware": {
       "gpu_name": "NVIDIA H100 80GB HBM3",
       "cpu": "x86_64",
-      "hostname": "della-h19g2"
+      "hostname": "della-h19g2,della-h20g1,della-h21g2"
     },
-    "code_version": "88aef9f",
+    "code_version": "0083a8f5f,c1d181ec5",
     "package_versions": {
       "jax": "0.9.0.1",
       "jaxlib": "0.9.0.1",
@@ -15,19 +15,31 @@
     },
     "stages": {
       "make_dataset": {
-        "wall_seconds": 26.51,
-        "peak_cpu_memory_gb": 2.317,
-        "peak_gpu_memory_gb": 0.0
+        "wall_seconds": 26.59,
+        "peak_cpu_memory_gb": 8.425,
+        "peak_gpu_memory_gb": 42.481,
+        "n_runs": 6,
+        "wall_seconds_min": 26.04,
+        "wall_seconds_max": 27.18,
+        "peak_gpu_reserved_gb": 72.615
       },
       "pipeline": {
-        "wall_seconds": 434.09,
-        "peak_cpu_memory_gb": 2.342,
-        "peak_gpu_memory_gb": 0.0
+        "wall_seconds": 615.94,
+        "peak_cpu_memory_gb": 81.018,
+        "peak_gpu_memory_gb": 40.341,
+        "n_runs": 6,
+        "wall_seconds_min": 611.43,
+        "wall_seconds_max": 770.43,
+        "peak_gpu_reserved_gb": 76.224
       },
       "compute_state": {
-        "wall_seconds": 158.02,
-        "peak_cpu_memory_gb": 2.342,
-        "peak_gpu_memory_gb": 0.0
+        "wall_seconds": 139.76,
+        "peak_cpu_memory_gb": 16.785,
+        "peak_gpu_memory_gb": 44.532,
+        "n_runs": 6,
+        "wall_seconds_min": 137.81,
+        "wall_seconds_max": 144.39,
+        "peak_gpu_reserved_gb": 77.87
       }
     }
   },
@@ -35,9 +47,9 @@
     "hardware": {
       "gpu_name": "NVIDIA A100-SXM4-80GB",
       "cpu": "x86_64",
-      "hostname": "della-l08g5"
+      "hostname": "della-l07g6,della-l08g1,della-l08g6,della-l09g3,della-l09g5,della-l09g6"
     },
-    "code_version": "21e6739*",
+    "code_version": "0083a8f5f,c1d181ec5",
     "package_versions": {
       "jax": "0.9.0.1",
       "jaxlib": "0.9.0.1",
@@ -47,19 +59,31 @@
     },
     "stages": {
       "make_dataset": {
-        "wall_seconds": 30.37,
-        "peak_cpu_memory_gb": 1.65,
-        "peak_gpu_memory_gb": 0.0
+        "wall_seconds": 26.85,
+        "peak_cpu_memory_gb": 8.484,
+        "peak_gpu_memory_gb": 42.481,
+        "n_runs": 6,
+        "wall_seconds_min": 26.12,
+        "wall_seconds_max": 27.68,
+        "peak_gpu_reserved_gb": 72.225
       },
       "pipeline": {
-        "wall_seconds": 548.95,
-        "peak_cpu_memory_gb": 1.65,
-        "peak_gpu_memory_gb": 0.0
+        "wall_seconds": 679.64,
+        "peak_cpu_memory_gb": 80.449,
+        "peak_gpu_memory_gb": 40.341,
+        "n_runs": 6,
+        "wall_seconds_min": 657.91,
+        "wall_seconds_max": 689.07,
+        "peak_gpu_reserved_gb": 75.601
       },
       "compute_state": {
-        "wall_seconds": 201.22,
-        "peak_cpu_memory_gb": 1.645,
-        "peak_gpu_memory_gb": 0.0
+        "wall_seconds": 164.3,
+        "peak_cpu_memory_gb": 17.27,
+        "peak_gpu_memory_gb": 30.418,
+        "n_runs": 6,
+        "wall_seconds_min": 160.25,
+        "wall_seconds_max": 166.66,
+        "peak_gpu_reserved_gb": 60.294
       }
     }
   }
