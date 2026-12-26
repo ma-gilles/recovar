@@ -146,6 +146,7 @@ def _run_pipeline(
         "-m",
         "recovar.command_line",
         "pipeline",
+        "--no-use-ppca",  # the quality baselines are covariance runs of the published code
         str(particles),
         "--poses",
         str(dataset_dir / "poses.pkl"),
@@ -161,7 +162,10 @@ def _run_pipeline(
         str(_ZDIM),
     ]
     if tilt_series:
-        cmd += ["--tilt-series"]
+        # The baselines were generated with one contrast per tilt image, and the simulated
+        # fixture draws one contrast per tilt image, so keep that instead of the pipeline's
+        # tilt-series default of one contrast per particle.
+        cmd += ["--tilt-series", "--no-shared_contrast_across_tilts"]
     if premultiplied_ctf:
         cmd += ["--premultiplied-ctf"]
     # Baselines without an explicit model were generated with the single radial noise model.

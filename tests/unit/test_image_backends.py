@@ -988,6 +988,38 @@ def test_collate_to_jax_handles_none_scalar_ndarray_and_nested_sequences():
     np.testing.assert_array_equal(np.array(out_nested[1]), np.array([5, 7], dtype=np.int32))
 
 
+def test_collate_keeps_index_columns_on_the_host_and_images_on_the_device():
+    import jax
+
+    items = [
+        (np.ones((1, 2, 2), dtype=np.float32), 3, 3),
+        (np.zeros((1, 2, 2), dtype=np.float32), 5, 5),
+    ]
+    images, particle_indices, image_indices = image_backends._collate_batch_to_jax(items)
+    assert isinstance(images, jax.Array)
+    # Same dtypes as the device arrays these columns used to be (they depend on jax_enable_x64).
+    int_dtype = jax.numpy.asarray([3, 5]).dtype
+    float_dtype = jax.numpy.asarray([np.inf]).dtype
+    for column in (particle_indices, image_indices):
+        assert isinstance(column, np.ndarray)
+        assert column.dtype == int_dtype
+        np.testing.assert_array_equal(column, [3, 5])
+
+    # Tilt series: one integer array of image indices per particle.
+    tilt_items = [
+        (np.ones((2, 2, 2), dtype=np.float32), 0, np.array([4, 6], dtype=np.int64)),
+        (np.ones((1, 2, 2), dtype=np.float32), 1, np.array([9], dtype=np.int64)),
+    ]
+    images, particle_indices, image_indices = image_backends._collate_batch_to_jax(tilt_items)
+    assert isinstance(images, jax.Array) and images.shape == (3, 2, 2)
+    assert isinstance(image_indices, np.ndarray) and image_indices.dtype == int_dtype
+    np.testing.assert_array_equal(image_indices, [4, 6, 9])
+
+    # The placeholder particle index of an image stack without groups is a float.
+    no_group = image_backends._collate_batch_to_jax([np.inf, np.inf])
+    assert isinstance(no_group, np.ndarray) and no_group.dtype == float_dtype
+
+
 def test_collate_to_jax_single_numpy_batch_skips_concatenate(monkeypatch):
     arr = np.arange(6, dtype=np.float32).reshape(1, 2, 3)
     monkeypatch.setattr(

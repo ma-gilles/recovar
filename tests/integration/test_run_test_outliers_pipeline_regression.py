@@ -240,6 +240,7 @@ def _run_outliers_pipeline(
         "-m",
         "recovar.command_line",
         "pipeline_with_outliers",
+        "--no-use-ppca",  # the quality baselines are covariance runs of the published code
         str(mrcs),
         "--poses",
         str(poses),
@@ -663,6 +664,7 @@ def test_outliers_pipeline_cryo_et_regression_against_baseline(tmp_path):
         "-m",
         "recovar.command_line",
         "pipeline_with_outliers",
+        "--no-use-ppca",  # the quality baselines are covariance runs of the published code
         str(star),
         "--poses",
         str(poses),

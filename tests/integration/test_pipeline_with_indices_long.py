@@ -230,6 +230,7 @@ def _run_pipeline_with_ind(
         "-m",
         "recovar.command_line",
         "pipeline_with_outliers",
+        "--no-use-ppca",  # the quality baselines are covariance runs of the published code
         str(mrcs),
         "--poses",
         str(poses),
@@ -272,6 +273,7 @@ def _run_pipeline_with_particle_ind(
         "-m",
         "recovar.command_line",
         "pipeline_with_outliers",
+        "--no-use-ppca",  # the quality baselines are covariance runs of the published code
         str(star),
         "--poses",
         str(poses),

@@ -226,7 +226,10 @@ def estimate_principal_components(
     logger.info("memory after rescaling")
     utils.report_memory_device(logger=logger)
 
-    if options.contrast == "contrast_qr" or options.ignore_zero_frequency:
+    # --correct-contrast scales each image (or each tilt-series particle, "contrast_qr_shared") by its contrast, so the
+    # contrast variation lies along the mean: the components are taken orthogonal to the masked mean.
+    knock_out_contrast = options.contrast.startswith("contrast_qr")
+    if knock_out_contrast or options.ignore_zero_frequency:
         c_time = time.time()
         # Keep reference (not copy) for debugging; numpy arrays below are reassigned, not mutated
         u["rescaled_no_contrast"] = u["rescaled"]
@@ -241,7 +244,7 @@ def estimate_principal_components(
             volume_shape,
             vol_batch_size,
             options.ignore_zero_frequency,
-            options.contrast == "contrast_qr",
+            knock_out_contrast,
         )
 
         if not options.keep_intermediate:

@@ -314,3 +314,20 @@ def test_pipeline_with_outliers_preserves_initial_subset_index_space_between_rou
         np.testing.assert_array_equal(pickle.load(f), combined_images_round_1)
     with open(tmp_path / "pipeline" / "round_2" / "particle_inliers_round_1.pkl", "rb") as f:
         np.testing.assert_array_equal(pickle.load(f), combined_particles_round_1)
+
+
+@pytest.mark.parametrize(
+    "tilt_series, chosen, expected, changed",
+    [
+        (True, None, False, True),  # bad tilt images are found by their own contrast
+        (True, True, True, False),  # the user's choice stands
+        (True, False, False, False),
+        (False, None, None, False),  # single particles: nothing to resolve
+    ],
+)
+def test_outlier_rounds_keep_one_contrast_per_tilt_image(tmp_path, tilt_series, chosen, expected, changed):
+    args = _make_args(tmp_path, tilt_series=tilt_series)
+    args.shared_contrast_across_tilts = chosen
+
+    assert pipeline_with_outliers._keep_per_image_contrast_for_tilt_outliers(args) is changed
+    assert args.shared_contrast_across_tilts is expected

@@ -77,7 +77,7 @@ def test_ppca_pipeline_metrics(tmp_path):
     assert groups.shape == gt_contrast.shape == (2000,)
     results = {}
     for method, extra in (
-        ("covariance", []),
+        ("covariance", ["--no-use-ppca"]),  # PPCA is the default estimator
         ("ppca", ["--use-ppca", "--ppca-zdim", "4", "--ppca-em-iters", "8"]),
     ):
         started = perf_counter()
@@ -164,7 +164,7 @@ def test_ppca_pipeline_full_resolution(tmp_path):
     ppca = ["--use-ppca", "--ppca-zdim", str(zdim), "--ppca-em-iters", "20"]
     results = {}
     for name, options, box in (
-        ("covariance", [], 128),
+        ("covariance", ["--no-use-ppca"], 128),  # PPCA is the default estimator
         ("ppca_full", [*ppca, "--ppca-downsample-resolution", "off"], 128),
         ("ppca_downsampled", [*ppca, "--ppca-downsample-resolution", "12"], 94),
     ):
@@ -193,8 +193,8 @@ def test_ppca_pipeline_full_resolution(tmp_path):
         wall_seconds = perf_counter() - started
         result = PipelineOutput(str(run_dir / name))
         assert tuple(result.get("volume_shape")) == (128,) * 3
-        assert result.get("heterogeneity_method") == ("ppca" if options else "covariance")
-        if options:
+        assert result.get("heterogeneity_method") == ("covariance" if name == "covariance" else "ppca")
+        if name != "covariance":
             info = result.get("ppca_info")
             assert info["em_iters"] == 20
             assert info["downsample"]["fitting_box_size"] == box

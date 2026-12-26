@@ -648,3 +648,31 @@ def test_keep_input_mask_dilated_not_all_ones(tmp_path):
     )
     # keep_input_mask keeps the raw input as the (soft) volume mask.
     np.testing.assert_allclose(np.asarray(volume_mask), soft, rtol=0, atol=1e-6)
+
+
+def test_keep_input_mask_is_resampled_to_the_working_grid(tmp_path):
+    """A mask kept as is must still follow the pipeline's downsampling of the box.
+
+    The pipeline downsamples boxes above 256 by default while the mask file stays at the original box;
+    the kept mask then had the wrong size and the first volume save failed on a reshape.
+    """
+    original, working = 40, 32
+    coords = np.indices((original,) * 3) - original / 2
+    blob = (np.sqrt((coords**2).sum(0)) < 10).astype(np.float32)
+    mrc_path = tmp_path / "mask_at_original_box.mrc"
+    utils.write_mrc(str(mrc_path), blob, voxel_size=1.0)
+
+    volume_mask, dilated_volume_mask = mask.masking_options(
+        str(mrc_path), None, (working,) * 3, np.float32, 0, True, None
+    )
+
+    volume_mask = np.asarray(volume_mask)
+    assert volume_mask.shape == (working,) * 3
+    assert np.asarray(dilated_volume_mask).shape == (working,) * 3
+    assert volume_mask.min() >= 0.0 and volume_mask.max() <= 1.0
+    # Same object at the coarser sampling: the enclosed fraction of the box is unchanged.
+    np.testing.assert_allclose(volume_mask.mean(), blob.mean(), rtol=0.05)
+    centre = working // 2
+    assert volume_mask[centre, centre, centre] > 0.99
+    assert volume_mask[0, 0, 0] < 0.01
+

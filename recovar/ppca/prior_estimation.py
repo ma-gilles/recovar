@@ -248,18 +248,21 @@ def estimate_gaussian_shell_prior_from_data(dataset, mean_estimate, npc, volume_
     }
 
 
-def estimate_hybrid_shell_prior_from_data(dataset, mean_estimate, npc, volume_shape, batch_size):
+def estimate_hybrid_shell_prior_from_data(dataset, mean_estimate, npc, volume_shape, batch_size, mean_power=None):
     """Estimate the provisional hybrid-shell PPCA prior from data.
 
     This uses the legacy Gaussian shell estimate and repairs unreliable shells
     with a ``|mean|^2`` scaffold.  It is the current stopgap prior for PPCA
     pipeline integration and should be tightened up later.
+
+    ``mean_power``: per-voxel power of the mean for the scaffold, in place of ``|mean_estimate|^2``
+    (for example the signal spectrum of the mean, which holds no reconstruction noise); shells
+    where its average is not positive get no scaffold.
     """
     gaussian = estimate_gaussian_shell_prior_from_data(dataset, mean_estimate, npc, volume_shape, batch_size)
-    mean_sq_shells = shell_average_real(
-        np.abs(np.asarray(mean_estimate).reshape(-1)) ** 2,
-        volume_shape,
-    )
+    if mean_power is None:
+        mean_power = np.abs(np.asarray(mean_estimate).reshape(-1)) ** 2
+    mean_sq_shells = np.maximum(shell_average_real(np.asarray(mean_power).reshape(-1), volume_shape), 0.0)
     repaired = repair_shell_total_with_mean_sq(
         gaussian["shell_mean"],
         mean_sq_shells,

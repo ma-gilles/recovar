@@ -463,7 +463,12 @@ class TiltSeriesOriginalIndexMap:
             raise ValueError("tilt_numbers must have one entry per original image")
 
     @classmethod
-    def from_particles_file(cls, particles_file, *, datadir=None, ntilts=None):
+    def from_particles_file(cls, particles_file, *, datadir=None, ntilts=None, tilt_file_option="relion5"):
+        """Build the map from a tilt-series STAR file.
+
+        ``tilt_file_option`` ("relion5" or "warp") selects how tilts are ranked for ``ntilts``, and
+        must match the option the dataset is loaded with.
+        """
         from recovar.data_io import image_backends
 
         # Parse the original file once and freeze the canonical
@@ -497,6 +502,7 @@ class TiltSeriesOriginalIndexMap:
                 particles_file,
                 datadir=datadir,
                 lazy=True,
+                tilt_file_option=tilt_file_option,
             )
             tilt_numbers = np.asarray(tilt_dataset.tilt_numbers, dtype=np.int32)
 

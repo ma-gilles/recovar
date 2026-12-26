@@ -265,8 +265,11 @@ def add_args(parser: argparse.ArgumentParser):
     tilt.add_argument(
         "--shared_contrast_across_tilts",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Share contrast across tilts in cryo-ET",
+        default=None,
+        help=(
+            "Cryo-ET: one contrast per particle, shared by its tilt images (the default with --tilt-series). "
+            "--no-shared_contrast_across_tilts estimates one contrast per tilt image."
+        ),
     )
     tilt.add_argument(
         "--premultiplied-ctf",
@@ -340,9 +343,10 @@ def add_args(parser: argparse.ArgumentParser):
     adv.add_argument(
         "--ignore-zero-frequency",
         dest="ignore_zero_frequency",
-        action="store_true",
-        help="Ignore zero frequency (useful when images are normalized to 0 mean). "
-        "Experimental: inflates DC noise by 1e16",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Ignore the zero frequency of the images (their mean, often normalized away): inflates its "
+        "noise by 1e16. Default: on with PPCA, off with the covariance estimator (--no-use-ppca).",
     )
     adv.add_argument(
         "--padding",
@@ -370,15 +374,20 @@ def add_args(parser: argparse.ArgumentParser):
     adv.add_argument(
         "--use-ppca",
         dest="use_ppca",
-        action="store_true",
-        help="Refine the covariance basis with PPCA EM before exporting embeddings.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Estimate the principal components with probabilistic PCA fitted by EM (default; needs a CUDA "
+        "GPU). Its defaults: --ppca-loading-uncertainty, --ppca-crossfit with --ppca-crossfit-noise-scale, "
+        "--ppca-pc-prior ml, --ignore-zero-frequency, --ppca-em-iters 40, one latent dimension "
+        "(--ppca-zdim). --no-use-ppca uses the covariance estimator, which stores the embeddings of every "
+        "--zdim and runs on the CPU too.",
     )
     adv.add_argument(
         "--ppca-em-iters",
         dest="ppca_em_iters",
         type=int,
-        default=20,
-        help="Number of PPCA EM refinement iterations when --use-ppca is enabled.",
+        default=40,
+        help="Number of PPCA EM iterations (default 40).",
     )
     adv.add_argument(
         "--ppca-zdim",
@@ -486,6 +495,156 @@ def add_args(parser: argparse.ArgumentParser):
         ),
     )
     adv.add_argument(
+        "--ppca-crossfit",
+        dest="ppca_crossfit",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Cross-fit the PPCA latent model (default on with PPCA). The components are fitted on every image as usual; "
+            "they are then re-estimated without each half-set, and the eigenvalues, the contrast "
+            "prior and the embedding of an image all use the components that did not see it. This "
+            "removes the shrinkage of the eigenvalues by the prior on the components and the "
+            "overfit of the embedding to the images that selected them. Tilt series: eigenvalues "
+            "only."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-crossfit-covariance-images",
+        dest="ppca_crossfit_covariance_images",
+        type=int,
+        default=0,
+        help=(
+            "With --ppca-crossfit: number of images (particles for tilt series), drawn at random "
+            "and evenly from the two half-sets, whose statistics fit the eigenvalues and the "
+            "contrast prior. 0 = all images (default)."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-crossfit-folds",
+        dest="ppca_crossfit_folds",
+        type=int,
+        default=2,
+        help=(
+            "With --ppca-crossfit: number of folds. 2 (default) uses the two half-sets, so an image "
+            "is scored with components fitted on the other half of the data. K > 2 splits the "
+            "particles into K folds and scores each with components fitted on the other K - 1: "
+            "closer to the components of the full data, for K extra EM runs."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-crossfit-noise-scale",
+        dest="ppca_crossfit_noise_scale",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "With --ppca-crossfit (default on with it): also estimate one noise scale for the latent variables. Variance "
+            "that the components leave out (heterogeneity beyond them, interpolation error) acts "
+            "as extra noise on each image's latent coordinates; without this option it is "
+            "attributed to the eigenvalues, which come out too large, and the embedding is "
+            "regularised too little."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-pc-prior",
+        dest="ppca_pc_prior",
+        choices=("shared", "ml"),
+        default=None,
+        help=(
+            "Prior variance of the PPCA loadings. 'shared': one variance per Fourier shell for all "
+            "components, from the data variance. 'ml' (default with --ppca-loading-uncertainty): one "
+            "variance per component and shell, re-estimated by type-II maximum likelihood during the EM "
+            "(Bayesian PCA with relevance determination per shell), which shrinks the noise of weak "
+            "components and switches off components the data do not support. Needs "
+            "--ppca-loading-uncertainty."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-pc-prior-start",
+        dest="ppca_pc_prior_start",
+        type=int,
+        default=4,
+        help=(
+            "First EM iteration (0-based) whose M-step updates the per-component prior of --ppca-pc-prior ml; "
+            "the iterations before it use the shared prior. Default 4."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-fit-contrast",
+        dest="ppca_fit_contrast",
+        choices=("particle", "mean"),
+        default=None,
+        help=(
+            "PPCA fit of the components with contrast correction: 'particle' scales the whole particle by its "
+            "contrast, y = c A (mu + W z); 'mean' scales the mean only, y = c A mu + A W z, and lets the latent "
+            "carry the amplitude of the deviation. The embedding uses y = c A (mu + W z) in both cases. "
+            "Default mean with --ppca-loading-uncertainty, whose E-step pulls the contrast of 'particle' "
+            "below one while components are undetermined (many components, noisy images); particle otherwise."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-fit-mean",
+        dest="ppca_fit_mean",
+        choices=("halfsets", "otherhalf"),
+        default=None,
+        help=(
+            "Mean the E-step of the PPCA fit compares the images with. halfsets: the average of the two "
+            "unregularized half-set reconstructions, which holds the noise of every image. otherhalf: the images of "
+            "each half-set are compared with the regularized mean of the other half-set, which holds none of their "
+            "noise. The M-step subtracts the half-set average in both cases. Default: otherhalf with "
+            "--ppca-tilt-latent particle, halfsets otherwise."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-prior-mean",
+        dest="ppca_prior_mean",
+        choices=("fit", "spectrum"),
+        default=None,
+        help=(
+            "Where the initial prior of the PPCA components takes its variance in shells with no reliable direct "
+            "estimate: a multiple of the shell power of the mean. fit: the power of the mean of the fit, "
+            "which there is its reconstruction noise. spectrum: the signal spectrum estimated for the regularization "
+            "of the mean (from the half-set FSC), with the direct estimate taken around the regularized mean. "
+            "Default: spectrum with --ppca-tilt-latent particle, fit otherwise."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-tilt-latent",
+        dest="ppca_tilt_latent",
+        choices=("image", "particle"),
+        default=None,
+        help=(
+            "Tilt series, PPCA fit of the components: 'image' treats every tilt image as an independent sample; "
+            "'particle' gives the tilt images of a particle one latent variable and one contrast. The embedding "
+            "is per particle in both cases. Default: particle for tilt series fitted with "
+            "--ppca-loading-uncertainty (the PPCA default), image otherwise."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-pc-prior-update",
+        dest="ppca_pc_prior_update",
+        choices=("em", "mackay"),
+        default=None,
+        help=(
+            "Update of the per-component prior of --ppca-pc-prior ml after each M-step. 'em': "
+            "the posterior second moment of the loadings. 'mackay': MacKay's update, with the same fixed "
+            "points, which converges in far fewer iterations in shells and components with little signal. "
+            "Default: mackay with --ppca-tilt-latent particle, em otherwise."
+        ),
+    )
+    adv.add_argument(
+        "--ppca-loading-uncertainty",
+        dest="ppca_loading_uncertainty",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Variational E-step for the PPCA fit (default on with PPCA): average the latent precision over the "
+            "posterior of the loadings, and learn the std of the contrast prior N(1, s2) "
+            "instead of rescaling the loadings by the mean contrast. Keeps the latent scale "
+            "consistent with its prior, which removes most of the upward bias of the "
+            "estimated contrast. Best combined with --ppca-embed-use-em-contrasts."
+        ),
+    )
+    adv.add_argument(
         "--ppca-update-noise",
         dest="ppca_update_noise",
         action="store_true",
@@ -501,10 +660,10 @@ def add_args(parser: argparse.ArgumentParser):
         type=str,
         default=None,
         help=(
-            "Comma-separated list of how many PCs to assign to each mask. "
-            "E.g. '5,5' assigns PCs 0-4 to mask 0 and PCs 5-9 to mask 1. "
-            "Requires --use-complement-mask or multiple masks. "
-            "If omitted, PCs are split evenly across masks."
+            "With --use-complement-mask: components fitted per mask, complement first, focus last. "
+            "The last entry must equal --ppca-zdim (the size of the written embedding); the first is "
+            "the number of extra components confined to the complement, which are dropped from the "
+            "outputs after embedding. E.g. '20,10' with --ppca-zdim 10. Default: 20 for the complement."
         ),
     )
     adv.add_argument(
@@ -573,7 +732,9 @@ def _peek_image_size(particles_file: str, datadir: str = "", strip_prefix=None) 
                         if os.path.exists(full):
                             import mrcfile
 
-                            with mrcfile.open(full, mode="r", header_only=True) as mrc:
+                            # permissive: Warp/cryoDRGN-written stacks can lack the "MAP " id and
+                            # machine stamp, and RECOVAR's own loader reads them.
+                            with mrcfile.open(full, mode="r", header_only=True, permissive=True) as mrc:
                                 return int(mrc.header.ny)
                         break
 
@@ -594,7 +755,10 @@ def _peek_image_size(particles_file: str, datadir: str = "", strip_prefix=None) 
         if first:
             import mrcfile
 
-            with mrcfile.open(first, mode="r", header_only=True) as mrc:
+            # A relative entry is relative to the list, as in MultiMRCLoader.from_txt.
+            if not os.path.isabs(first):
+                first = os.path.join(os.path.dirname(particles_file), first)
+            with mrcfile.open(first, mode="r", header_only=True, permissive=True) as mrc:
                 return int(mrc.header.ny)
 
     # Generic fallback — expensive for .star (opens all MRC headers)
@@ -949,6 +1113,18 @@ def _compute_embeddings(means, u, s, dataset, volume_mask, options, gpu_memory, 
     return (latent_coords, latent_coords_noreg, latent_precision, latent_precision_noreg, contrasts, contrasts_noreg)
 
 
+def _resolve_shared_tilt_contrast(args):
+    """Whether the contrast of a tilt-series particle is one value shared by its tilt images.
+
+    ``--shared_contrast_across_tilts`` unset means yes for tilt series (the contrast belongs to the
+    particle, like its latent coordinates) and no otherwise.
+    """
+    shared = getattr(args, "shared_contrast_across_tilts", None)
+    if shared is None:
+        return bool(getattr(args, "tilt_series", False))
+    return bool(shared)
+
+
 def _resolve_ppca_contrast_mode(args):
     """Resolve the PPCA contrast mode from CLI args."""
     if getattr(args, "ppca_contrast_mode", "auto") != "auto":
@@ -977,6 +1153,32 @@ def _resolve_ppca_contrast_grid(contrast_mode):
     return np.asarray(nodes, dtype=np.float32), np.asarray(weights, dtype=np.float32)
 
 
+def _resolve_ppca_fit_options(args, tilt_series):
+    """Set the options of the PPCA fit that were left unset, from the kind of data.
+
+    Tilt series fitted with the variational E-step: one latent and one contrast per particle in
+    the fit (``--ppca-tilt-latent particle``), the model of the data. That fit needs the other
+    half-set's mean in the E-step, the initial prior from the signal spectrum of the mean and
+    MacKay's update of the per-component prior (docs/math/contrast_in_ppca_em.md, "Tilt series"),
+    which are then the defaults. Single particles, and tilt series without the variational E-step,
+    keep one latent per image, the half-set average, the prior around the mean of the fit and the
+    EM update. Returns ``args``.
+    """
+    if getattr(args, "ppca_tilt_latent", None) is None:
+        per_particle = tilt_series and bool(getattr(args, "ppca_loading_uncertainty", False))
+        args.ppca_tilt_latent = "particle" if per_particle else "image"
+    per_particle = args.ppca_tilt_latent == "particle"
+    if getattr(args, "ppca_fit_mean", None) is None:
+        args.ppca_fit_mean = "otherhalf" if per_particle else "halfsets"
+    if getattr(args, "ppca_prior_mean", None) is None:
+        args.ppca_prior_mean = "spectrum" if per_particle else "fit"
+    if getattr(args, "ppca_pc_prior_update", None) is None:
+        # MacKay's update is one of the per-component prior.
+        learned_prior = str(getattr(args, "ppca_pc_prior", "shared")) == "ml"
+        args.ppca_pc_prior_update = "mackay" if per_particle and learned_prior else "em"
+    return args
+
+
 def _resolve_ppca_zdim(args):
     """Return the single latent dimension used by the direct PPCA pipeline path."""
     basis_size = int(getattr(args, "ppca_zdim", 10))
@@ -985,12 +1187,109 @@ def _resolve_ppca_zdim(args):
     return basis_size
 
 
+def _split_shell_prior_within_masks(W_prior, pcs_per_mask):
+    """Starting prior variance of the loadings when the components are confined to several masks.
+
+    The shell prior divides the shell variance evenly over all fitted components. Masks are disjoint
+    regions, so the components of one mask share that variance among themselves only: a focus component
+    starts with the prior of a fit of the focus mask alone, however many complement components are
+    fitted beside it. ``W_prior``: (volume, sum(pcs_per_mask)), components grouped by mask.
+    """
+    if len(pcs_per_mask) == 1:
+        return W_prior
+    components_in_own_mask = np.repeat(pcs_per_mask, pcs_per_mask)
+    return W_prior * (W_prior.shape[1] / components_in_own_mask)[None, :].astype(W_prior.dtype)
+
+
+def _resolve_ppca_pcs_per_mask(args, n_masks, latent_size, default_rest):
+    """Return the number of PPCA components confined to each mask, complement first.
+
+    ``--ppca-zdim`` is the dimension of the embedding the pipeline writes, i.e. the number of
+    components in the last (focus) mask. With ``--use-complement-mask`` the fit carries extra
+    components confined to the complement, which are dropped from the outputs after embedding,
+    exactly as the covariance path does with its ``zdim_for_rest`` components.
+    """
+    if n_masks == 1:
+        return [latent_size]
+    text = getattr(args, "ppca_pcs_per_mask", None)
+    if text is None:
+        return [default_rest] * (n_masks - 1) + [latent_size]
+    counts = [int(x) for x in text.split(",")]
+    if len(counts) != n_masks:
+        raise ValueError(f"--ppca-pcs-per-mask has {len(counts)} entries but there are {n_masks} masks")
+    if min(counts) <= 0:
+        raise ValueError(f"--ppca-pcs-per-mask entries must be positive, got {text}")
+    if counts[-1] != latent_size:
+        raise ValueError(
+            f"--ppca-pcs-per-mask must end with the focus latent size --ppca-zdim ({latent_size}), got {text}; "
+            "the earlier entries are the extra components fitted in the complement mask"
+        )
+    if len(set(counts[:-1])) != 1:
+        raise ValueError(f"--ppca-pcs-per-mask must give every complement mask the same count, got {text}")
+    return counts
+
+
 def _configure_ppca_single_zdim(args, options):
-    """Force pipeline metadata/options into the single-zdim PPCA contract."""
+    """Set the latent dimensions of a PPCA run: one fit of ``--ppca-zdim`` components.
+
+    PPCA fits ``--ppca-zdim`` components once (``options.zs_dim_to_test``); the embeddings of the
+    smaller ``--zdim`` values are the leading marginals of that fit (:func:`_leading_marginal_embeddings`)
+    and are stored too, so ``args.zdim`` keeps them. Larger ones need a larger ``--ppca-zdim``.
+    """
     basis_size = _resolve_ppca_zdim(args)
-    args.zdim = [basis_size]
+    requested = [int(z) for z in np.atleast_1d(getattr(args, "zdim", []))]
+    larger = sorted(z for z in requested if z > basis_size)
+    if larger:
+        logger.info(
+            "PPCA fits %d components: no embedding of zdim %s (pass --ppca-zdim to fit more)", basis_size, larger
+        )
+    args.zdim = sorted({z for z in requested if 0 < z < basis_size} | {basis_size})
     options.zs_dim_to_test = [basis_size]
     return basis_size
+
+
+def _leading_marginal_embeddings(embeddings, eigenvalues, zdims):
+    """Embeddings of the first ``k`` components, for each ``k`` in ``zdims``, from a PPCA embedding of ``q``.
+
+    ``embeddings``: the six embedding dictionaries (coordinates, coordinates without the prior,
+    their precisions, contrasts, contrasts without the prior) holding one key ``q``;
+    ``eigenvalues``: the ``q`` prior variances of the coordinates. Returns them with a key for every
+    ``k < q`` of ``zdims`` added.
+
+    The coordinates are Gaussian posteriors, so the embedding of the first ``k`` is their marginal:
+    the first ``k`` entries of the posterior mean, and the inverse of the leading block of the
+    posterior covariance (the Schur complement of the precision). The estimate without the prior
+    keeps no prior on the first ``k`` coordinates and integrates the other ``q - k`` out under their
+    prior ``N(0, eigenvalues)``: with ``A = H + diag(0, 1/eigenvalues_rest)`` and ``b = H m`` the
+    likelihood precision and linear term, the marginal has precision
+    ``A_kk - A_kr A_rr^-1 A_rk`` and linear term ``b_k - A_kr A_rr^-1 b_r``. The covariance
+    estimator instead embeds each ``k`` with ``k`` components alone.
+    """
+    coords, coords_noreg, precision, precision_noreg, contrasts, contrasts_noreg = (dict(d) for d in embeddings)
+    (q,) = coords.keys()
+    eigenvalues = np.asarray(eigenvalues, dtype=np.float64)[:q]
+    P = np.asarray(precision[q], dtype=np.float64)
+    H = np.asarray(precision_noreg[q], dtype=np.float64)
+    m = np.asarray(coords_noreg[q], dtype=np.float64)
+    b = np.einsum("nij,nj->ni", H, m)
+    for k in sorted({int(z) for z in zdims if 0 < int(z) < q}):
+        cov = np.linalg.inv(P)[:, :k, :k]
+        prec_k = np.linalg.inv(cov)
+        coords[k] = np.ascontiguousarray(coords[q][:, :k])
+        precision[k] = (0.5 * (prec_k + np.swapaxes(prec_k, -1, -2))).astype(np.float32)
+        A = H.copy()
+        A[:, k:, k:] += np.diag(1.0 / np.maximum(eigenvalues[k:], 1e-30 * max(eigenvalues.max(), 1e-30)))
+        gain = np.linalg.solve(A[:, k:, k:], np.swapaxes(A[:, :k, k:], -1, -2))  # A_rr^-1 A_rk
+        marginal = A[:, :k, :k] - np.einsum("nir,nrj->nij", A[:, :k, k:], gain)
+        linear = b[:, :k] - np.einsum("nri,nr->ni", gain, b[:, k:])
+        marginal = 0.5 * (marginal + np.swapaxes(marginal, -1, -2))
+        # The same relative ridge as the likelihood solve of the EM (_latent_posteriors).
+        ridge = 1e-8 * np.trace(marginal, axis1=1, axis2=2)[:, None, None] / k * np.eye(k)
+        coords_noreg[k] = np.linalg.solve(marginal + ridge, linear[..., None])[..., 0].astype(np.float32)
+        precision_noreg[k] = marginal.astype(np.float32)
+        contrasts[k] = contrasts[q]
+        contrasts_noreg[k] = contrasts_noreg[q]
+    return coords, coords_noreg, precision, precision_noreg, contrasts, contrasts_noreg
 
 
 def _make_ppca_initial_loading(volume_size, basis_size, seed=0, init_scale=0.01, volume_shape=None):
@@ -1027,6 +1326,12 @@ def _make_ppca_initial_loading(volume_size, basis_size, seed=0, init_scale=0.01,
     return W_half
 
 
+# A fit whose largest eigenvalue is below this fraction of the power of the mean found no heterogeneity.
+_PPCA_NO_SIGNAL_FRACTION = 1e-12
+# Eigenvalues below this are treated as this value when coordinates are rescaled by sqrt(eigenvalue).
+_PPCA_EIGENVALUE_FLOOR = 1e-30
+
+
 def _rescale_ppca_posteriors(expected_zs, second_moment_zs, eigenvalues):
     """Map PPCA latents into the covariance-PCA coordinate convention.
 
@@ -1047,31 +1352,149 @@ def _rescale_ppca_posteriors(expected_zs, second_moment_zs, eigenvalues):
     return np.asarray(mean_x.real, dtype=np.float32), np.asarray(cov_x.real, dtype=np.float32)
 
 
-def _build_ppca_embedding_outputs(expected_zs, second_moment_zs, eigenvalues, mean_c, basis_size):
-    """Build PipelineOutput-compatible embedding dictionaries from PPCA posteriors."""
-    coords, covariances = _rescale_ppca_posteriors(
-        np.asarray(expected_zs)[:, :basis_size],
-        np.asarray(second_moment_zs)[:, :basis_size, :basis_size],
-        np.asarray(eigenvalues)[:basis_size],
-    )
+def _build_ppca_embedding_outputs(
+    expected_zs, second_moment_zs, mean_c, basis_size, latent_size=None, *, eigenvalues, likelihood=None
+):
+    """Build PipelineOutput-compatible embedding dictionaries from PPCA posteriors.
+
+    ``basis_size`` is the number of fitted components; the dictionaries are keyed by ``latent_size``
+    (default ``basis_size``), the dimension left once complement-mask components are dropped.
+
+    The third and fourth dictionaries hold the per-image posterior *precision* (inverse covariance)
+    of the coordinates, the quantity :func:`recovar.heterogeneity.embedding.get_per_image_embedding`
+    returns and that ``compute_state``, ``analyze`` and the density estimators read from
+    ``latent_precision``.
+    """
+    latent_size = basis_size if latent_size is None else latent_size
+    expected_zs = np.asarray(expected_zs)[:, :basis_size]
+    second_moment_zs = np.asarray(second_moment_zs)[:, :basis_size, :basis_size]
+    coords, _ = _rescale_ppca_posteriors(expected_zs, second_moment_zs, np.asarray(eigenvalues)[:basis_size])
+    # Precision of x = sqrt(lambda) z from the covariance of z, in float64: the covariance of x of a
+    # component the fit switched off (eigenvalue near zero) underflows in float32 and cannot be inverted.
+    scale = np.sqrt(np.maximum(np.asarray(eigenvalues, dtype=np.float64)[:basis_size], _PPCA_EIGENVALUE_FLOOR))
+    mean_z = np.asarray(expected_zs, dtype=np.complex128)
+    covariance_z = (
+        np.asarray(second_moment_zs, dtype=np.complex128) - np.einsum("ni,nj->nij", mean_z, np.conj(mean_z))
+    ).real
+    precisions = np.linalg.inv(0.5 * (covariance_z + np.swapaxes(covariance_z, -1, -2)))
+    precisions = precisions / (scale[None, :, None] * scale[None, None, :])
+    precisions = (0.5 * (precisions + np.swapaxes(precisions, -1, -2))).astype(np.float32)
+    if not np.all(np.isfinite(precisions)):
+        raise ValueError("non-finite posterior precision of the PPCA latents")
     contrasts = np.asarray(mean_c, dtype=np.float32)
-    latent_coords = {basis_size: coords}
-    latent_covariances = {basis_size: covariances}
-    contrast_dict = {basis_size: contrasts}
+    latent_coords = {latent_size: coords}
+    latent_precision = {latent_size: precisions}
+    contrast_dict = {latent_size: contrasts}
+    coords_noreg, precision_noreg = dict(latent_coords), dict(latent_precision)
+    if likelihood is not None:
+        # Estimate and precision with no latent prior, in the same coordinates x = sqrt(lambda) z.
+        mean_z, precision_z = (np.asarray(a, dtype=np.float64) for a in likelihood)
+        coords_noreg = {latent_size: (mean_z[:, :basis_size] * scale[None, :]).astype(np.float32)}
+        precision_noreg = {
+            latent_size: (
+                precision_z[:, :basis_size, :basis_size] / (scale[None, :, None] * scale[None, None, :])
+            ).astype(np.float32)
+        }
     return (
         latent_coords,
-        dict(latent_coords),
-        latent_covariances,
-        dict(latent_covariances),
+        coords_noreg,
+        latent_precision,
+        precision_noreg,
         contrast_dict,
         dict(contrast_dict),
     )
+
+
+def _em_posteriors_in_dataset_order(dataset, *arrays):
+    """Reorder per-image EM posteriors from EM order to dataset image order.
+
+    ``ppca.EM`` processes one half-set after the other, so row ``j`` of its per-image outputs
+    belongs to image ``concatenate(dataset.halfset_indices)[j]``.
+    """
+    order = np.concatenate([np.asarray(indices) for indices in dataset.halfset_indices])
+    if not np.array_equal(np.sort(order), np.arange(order.size)):
+        raise ValueError("half-set indices must cover every image of the dataset exactly once")
+    out = []
+    for array in arrays:
+        array = np.asarray(array)
+        if array.shape[0] != order.size:
+            raise ValueError(f"expected {order.size} per-image rows, got {array.shape[0]}")
+        reordered = np.empty_like(array)
+        reordered[order] = array
+        out.append(reordered)
+    return out
+
+
+def _means_without_each_fold(dataset, means, n_folds, batch_size, noise_variance):
+    """Regularized mean reconstructed without each cross-fit fold, in fold order (Fourier).
+
+    What the images of a fold are compared with in the cross-fit (``crossfit_means`` of
+    :func:`recovar.ppca.ppca.EM`): the posterior mean of the density given the other images. Two
+    folds are the half-sets, whose regularized reconstructions the mean estimation already made;
+    with more folds one reconstruction per fold, under the same spectral prior.
+    """
+    if n_folds == 2:
+        # Fold k is half-set k (ppca._crossfit_folds): without it, the other half-set.
+        return [means.corrected1reg, means.corrected0reg]
+    if noise_variance is None:
+        raise ValueError("the means without each cross-fit fold need the noise variance of the mean estimation")
+    folds = [np.concatenate(fold) for fold in ppca_module._crossfit_folds(dataset, n_folds)]
+    all_images = np.sort(np.concatenate(folds))
+    return [
+        homogeneous.get_regularized_mean_of_images(
+            ppca_module._dataset_of_images(dataset, np.setdiff1d(all_images, fold)),
+            batch_size,
+            noise_variance,
+            means.prior,
+        )
+        for fold in folds
+    ]
+
+
+def _select_ppca_crossfit_images(dataset, n_images=0, seed=0):
+    """Images whose statistics fit the cross-fitted latent covariance (``ppca.EM``, ``crossfit_images``).
+
+    ``n_images`` are drawn at random, split evenly over the half-sets (a half-set with fewer images
+    gives all of them); 0 selects every image. For tilt series ``n_images`` counts particles, and
+    all the tilt images of a drawn particle are returned.
+    """
+    if n_images < 0:
+        raise ValueError(f"--ppca-crossfit-covariance-images must not be negative, got {n_images}")
+    if n_images == 0:
+        return np.arange(dataset.n_images)
+    rng = np.random.default_rng(seed)
+    tilt_series = bool(getattr(dataset, "tilt_series_flag", False))
+    if tilt_series:
+        halves = [np.asarray(dataset.halfset_local_group_indices(k)) for k in range(2)]
+    else:
+        halves = [np.asarray(indices) for indices in dataset.halfset_indices]
+    counts = [n_images // 2, n_images - n_images // 2]
+    chosen = np.concatenate(
+        [rng.choice(half, size=min(count, half.size), replace=False) for count, half in zip(counts, halves)]
+    )
+    if tilt_series:
+        particles = dataset.tilt_particles
+        chosen = np.concatenate([np.asarray(particles[int(particle)]) for particle in chosen])
+    return np.sort(chosen)
 
 
 def _as_pipeline_basis_dtype(arr):
     """Downcast PPCA basis outputs to the dtypes expected by pipeline output code."""
     arr = np.asarray(arr)
     return arr.astype(np.complex64 if np.iscomplexobj(arr) else np.float32)
+
+
+def _inflate_zero_frequency_noise(dataset, factor=1e16):
+    """Multiply the zero-frequency noise variance of ``dataset`` by ``factor``."""
+    model = dataset.noise
+    if isinstance(model, noise.VariableRadialNoiseModel):
+        radials = np.array(model.noise_variance_radials)
+        radials[:, 0] *= factor
+        dataset.set_noise(radials)
+    else:
+        radial = np.array(model.noise_variance_radial)
+        radial[0] *= factor
+        dataset.set_noise(radial)
 
 
 def _run_ppca_refinement(
@@ -1087,8 +1510,12 @@ def _run_ppca_refinement(
     zdim_for_rest,
     *,
     solvent_mask,
+    mean_noise_variance=None,
 ):
     """Run PPCA EM and return pipeline-compatible arrays.
+
+    ``mean_noise_variance`` is the noise variance the mean was reconstructed with; a cross-fit on
+    more than two folds needs it to reconstruct the mean without each fold.
 
     With ``--ppca-projected-covariance`` (i.e. ``args.ppca_projected_covariance``)
     a single projected-covariance refinement is folded into the *last* EM
@@ -1101,30 +1528,46 @@ def _run_ppca_refinement(
     * the ``"postprocess"`` / ``"embedding_source"`` info tags written into
       ``ppca_info`` for downstream provenance.
     """
-    basis_size = int(np.max(options.zs_dim_to_test))
-    if basis_size <= 0:
-        raise ValueError(f"PPCA basis size must be positive, got {basis_size}")
+    latent_size = int(np.max(options.zs_dim_to_test))
+    if latent_size <= 0:
+        raise ValueError(f"PPCA basis size must be positive, got {latent_size}")
+    # Components fitted: the focus latent size plus zdim_for_rest per complement mask.
+    pcs_per_mask = [zdim_for_rest] * (len(focus_masks) - 1) + [latent_size]
+    basis_size = int(sum(pcs_per_mask))
 
-    if getattr(args, "tilt_series", False):
-        raise ValueError("PPCA pipeline mode does not support --tilt-series yet")
+    # Tilt series: the EM gives the tilts of a particle one shared latent variable (and one
+    # contrast); see recovar.ppca.ppca._e_step_half_inner. Refinements that rebuild the latent
+    # spectrum image by image have no such grouping.
+    tilt_series = bool(getattr(dataset, "tilt_series_flag", False) or getattr(args, "tilt_series", False))
+    _resolve_ppca_fit_options(args, tilt_series)
+    if tilt_series and (
+        int(getattr(args, "ppca_refitb_every", 0)) > 0
+        or int(getattr(args, "ppca_projcov_every", 0)) > 0
+        or bool(getattr(args, "ppca_projected_covariance", False))
+    ):
+        raise ValueError("PPCA projected-covariance and RefitB refinements do not support --tilt-series")
+    crossfit = bool(getattr(args, "ppca_crossfit", False))
+    n_crossfit_covariance_images = int(getattr(args, "ppca_crossfit_covariance_images", 0))
+    if n_crossfit_covariance_images != 0 and not crossfit:
+        raise ValueError("--ppca-crossfit-covariance-images needs --ppca-crossfit")
+    n_crossfit_folds = int(getattr(args, "ppca_crossfit_folds", 2))
+    if n_crossfit_folds < 2:
+        raise ValueError(f"--ppca-crossfit-folds must be at least 2, got {n_crossfit_folds}")
+    if n_crossfit_folds != 2 and not crossfit:
+        raise ValueError("--ppca-crossfit-folds needs --ppca-crossfit")
+    crossfit_noise_scale = bool(getattr(args, "ppca_crossfit_noise_scale", False))
+    if crossfit_noise_scale and not crossfit:
+        raise ValueError("--ppca-crossfit-noise-scale needs --ppca-crossfit")
+    if tilt_series and bool(getattr(args, "ppca_embed_use_em_contrasts", False)):
+        # The EM posteriors are stored per image; the pipeline embedding is per particle.
+        raise ValueError("--ppca-embed-use-em-contrasts does not support --tilt-series")
 
-    # Multi-mask support: build masks array and PC assignment
+    # Multi-mask support: components are grouped by mask, complement first, so that the
+    # pipeline can drop the leading zdim_for_rest complement components after embedding.
     ppca_pc_mask_assignment = None
     if len(focus_masks) > 1:
-        pcs_per_mask_str = getattr(args, "ppca_pcs_per_mask", None)
-        if pcs_per_mask_str is not None:
-            pcs_per_mask = [int(x) for x in pcs_per_mask_str.split(",")]
-            if len(pcs_per_mask) != len(focus_masks):
-                raise ValueError(
-                    f"--ppca-pcs-per-mask has {len(pcs_per_mask)} entries but there are {len(focus_masks)} masks"
-                )
-            if sum(pcs_per_mask) != basis_size:
-                raise ValueError(f"--ppca-pcs-per-mask sums to {sum(pcs_per_mask)} but --ppca-zdim is {basis_size}")
-            assignment = []
-            for mask_idx, n_pcs in enumerate(pcs_per_mask):
-                assignment.extend([mask_idx] * n_pcs)
-            ppca_pc_mask_assignment = np.array(assignment, dtype=np.int32)
-        # else: EM() will default to even split
+        ppca_pc_mask_assignment = np.repeat(np.arange(len(focus_masks)), pcs_per_mask).astype(np.int32)
+        logger.info("PPCA multi-mask fit: components per mask (complement first) = %s", pcs_per_mask)
 
     logger.warning("PPCA pipeline mode currently uses the provisional hybrid-shell prior. This should be tightened up.")
 
@@ -1145,6 +1588,15 @@ def _run_ppca_refinement(
     elif resolution_option != "off":
         target_resolution = resolution_option
     source_size = dataset.grid_size
+    if tilt_series and target_resolution is not None:
+        # The reduced-box fitting stack is written as independent images, which would lose the
+        # particle grouping of the tilts.
+        if resolution_option != "auto":
+            raise ValueError("--ppca-downsample-resolution with an explicit resolution does not support --tilt-series")
+        logger.info(
+            "PPCA: tilt series are fitted at the pipeline box; the automatic fitting resolution is not applied."
+        )
+        target_resolution = None
     target_size = ppca_downsample.fitting_box_size(source_size, dataset.voxel_size, target_resolution)
     fitting_voxel_size = float(dataset.voxel_size) * source_size / target_size
     if target_resolution is not None:
@@ -1188,22 +1640,75 @@ def _run_ppca_refinement(
         fit_mean = means.combined
         fit_masks = focus_masks
         fit_dilated_mask = dilated_volume_mask
+        # Cross-fit: the images of a fold are compared with the regularized mean reconstructed
+        # without them (docs/math/ppca_crossfit.md, "The mean a fold is compared with").
+        crossfit_means = (
+            _means_without_each_fold(dataset, means, n_crossfit_folds, batch_size, mean_noise_variance)
+            if crossfit
+            else None
+        )
+        # E-step of the fit: the images of half-set k compared with the regularized mean of the other half-set.
+        other_half_means = [means.corrected1reg, means.corrected0reg] if args.ppca_fit_mean == "otherhalf" else None
+        # Initial prior of the components from the signal spectrum of the mean: the direct estimate
+        # around the regularized mean, the other shells from the signal power per Fourier voxel.
+        prior_mean, prior_mean_power = None, None
+        if args.ppca_prior_mean == "spectrum":
+            prior_mean = ((np.asarray(means.corrected0reg) + np.asarray(means.corrected1reg)) / 2).astype(
+                np.asarray(means.combined).dtype
+            )
+            prior_mean_power = np.asarray(means.prior, dtype=np.float64).real.reshape(dataset.volume_shape)
         if target_size < source_size:
             directory = temporary_files.enter_context(tempfile.TemporaryDirectory(prefix="ppca-", dir=args.outdir))
             fit_dataset = ppca_downsample.make_fitting_dataset(dataset, target_size, directory, batch_size, gpu_memory)
             fit_mean, (*fit_masks, fit_dilated_mask) = ppca_downsample.crop_mean_and_masks(
                 fit_mean, [*focus_masks, dilated_volume_mask], dataset.volume_shape, target_size
             )
+            if crossfit_means is not None:
+                crossfit_means = [
+                    ppca_downsample.crop_mean_and_masks(fold_mean, [], dataset.volume_shape, target_size)[0]
+                    for fold_mean in crossfit_means
+                ]
+            if other_half_means is not None:
+                other_half_means = [
+                    ppca_downsample.crop_mean_and_masks(half_mean, [], dataset.volume_shape, target_size)[0]
+                    for half_mean in other_half_means
+                ]
+            if prior_mean is not None:
+                prior_mean = ppca_downsample.crop_mean_and_masks(prior_mean, [], dataset.volume_shape, target_size)[0]
+                # A power on the fitting grid: the square of the amplitude factor of crop_mean_and_masks.
+                start = (source_size - target_size) // 2
+                window = (slice(start, start + target_size),) * 3
+                prior_mean_power = prior_mean_power[window] * (target_size / source_size) ** 4
 
         W_init = _make_ppca_initial_loading(fit_dataset.volume_size, basis_size, volume_shape=fit_dataset.volume_shape)
         prior_info = ppca_prior_estimation.estimate_hybrid_shell_prior_from_data(
-            fit_dataset, fit_mean, basis_size, fit_dataset.volume_shape, batch_size
+            fit_dataset,
+            fit_mean if prior_mean is None else prior_mean,
+            basis_size,
+            fit_dataset.volume_shape,
+            batch_size,
+            **({} if prior_mean_power is None else {"mean_power": prior_mean_power.reshape(-1)}),
         )
+        if "hybrid_prior_shells" in prior_info:
+            prior_shells = np.asarray(prior_info["hybrid_prior_shells"])
+            logger.info(
+                "PPCA initial prior of the components (%s): variance at shell 10 / last shell %.3g / %.3g, "
+                "last reliable shell %s",
+                args.ppca_prior_mean,
+                float(prior_shells[min(10, len(prior_shells) - 1)]),
+                float(prior_shells[-1]),
+                prior_info.get("last_reliable_shell"),
+            )
+        if getattr(options, "ignore_zero_frequency", False):
+            # The prior describes the volume and is estimated with the measured noise; only the fit
+            # ignores the zero frequency, as the embedding does.
+            logger.warning("ignore_zero_frequency is ON: inflating DC noise by 1e16 for the PPCA fit.")
+            _inflate_zero_frequency_noise(fit_dataset)
         U_ppca, S_ppca, W_ppca, expected_zs, second_moment_zs, iteration_data, posterior_info = ppca_module.EM(
             fit_dataset,
             fit_mean,
             W_init,
-            prior_info["W_prior"],
+            _split_shell_prior_within_masks(prior_info["W_prior"], pcs_per_mask),
             EM_iter=em_iter,
             disc_type_mean="cubic",
             disc_type="linear_interp",
@@ -1225,6 +1730,28 @@ def _run_ppca_refinement(
             masks=np.asarray(fit_masks, dtype=np.float32) if len(fit_masks) > 1 else None,
             pc_mask_assignment=ppca_pc_mask_assignment,
             update_noise=ppca_update_noise,
+            loading_uncertainty=bool(getattr(args, "ppca_loading_uncertainty", False)),
+            pc_prior=str(getattr(args, "ppca_pc_prior", "shared")),
+            pc_prior_start=int(getattr(args, "ppca_pc_prior_start", 4)),
+            tilt_latent=args.ppca_tilt_latent,
+            contrast_scales=str(getattr(args, "ppca_fit_contrast", None) or "particle"),
+            pc_prior_update=args.ppca_pc_prior_update,
+            crossfit_images=(
+                _select_ppca_crossfit_images(fit_dataset, n_crossfit_covariance_images) if crossfit else None
+            ),
+            crossfit_folds=n_crossfit_folds,
+            crossfit_noise_scale=crossfit_noise_scale,
+            crossfit_means=crossfit_means,
+            statistics_means=other_half_means,
+        )
+
+    mean_power = float(np.sum(np.abs(np.asarray(fit_mean)) ** 2))
+    if not np.any(np.asarray(S_ppca, dtype=np.float64) > _PPCA_NO_SIGNAL_FRACTION * mean_power):
+        logger.warning(
+            "PPCA: every component was switched off (largest eigenvalue %.3g, power of the mean %.3g): no "
+            "heterogeneity was found above the noise. The embedding is zero for every image.",
+            float(np.max(np.asarray(S_ppca))),
+            mean_power,
         )
 
     if target_size < source_size:
@@ -1241,19 +1768,32 @@ def _run_ppca_refinement(
     U_full = _as_pipeline_basis_dtype(U_full)
     u_rescaled = U_full
 
-    use_em_contrasts = (
-        bool(getattr(args, "ppca_embed_use_em_contrasts", False))
-        and contrast_mode == "marginalize"
-        and posterior_info is not None
-        and posterior_info.get("mean_c") is not None
+    # The embedding is the EM's own posteriors when they are cross-fitted (each image under the
+    # components that did not see it) or when asked for with a marginalised contrast. The EM keeps
+    # one latent per tilt image, so tilt series always take the per-particle embedding below.
+    has_em_posteriors = posterior_info is not None and posterior_info.get("mean_c") is not None
+    crossfitted = has_em_posteriors and posterior_info.get("crossfit") is not None
+    use_em_posteriors = has_em_posteriors and (
+        (crossfitted and not tilt_series)
+        or (bool(getattr(args, "ppca_embed_use_em_contrasts", False)) and contrast_mode == "marginalize")
     )
+    # Tilt series: the cross-fit's per-particle posteriors (one latent and one contrast per
+    # particle). They need the contrast shared by the tilts of a particle, the pipeline default.
+    use_particle_posteriors = (
+        tilt_series
+        and crossfitted
+        and posterior_info.get("particles") is not None
+        and bool(getattr(args, "shared_contrast_across_tilts", False))
+    )
+    if crossfitted and tilt_series and not use_particle_posteriors:
+        logger.info(
+            "PPCA: tilt series with one contrast per tilt image take the cross-fitted eigenvalues; "
+            "the embedding uses the joint components"
+        )
 
-    if use_em_contrasts:
-        # Use EM's marginalized posterior contrasts directly, bypassing the
-        # profile-MAP grid search. The EM posteriors (z, c) are consistent
-        # with each other; re-profiling would discard the logdet correction
-        # and over-estimate contrast.
-        logger.info("PPCA: using EM marginalized contrasts for embedding (--ppca-embed-use-em-contrasts)")
+    if use_particle_posteriors:
+        logger.info("PPCA: embedding from the cross-fitted posteriors of the particles")
+        particles = posterior_info["particles"]
         (
             latent_coords,
             latent_coords_noreg,
@@ -1261,7 +1801,47 @@ def _run_ppca_refinement(
             latent_precision_noreg,
             contrasts,
             contrasts_noreg,
-        ) = _build_ppca_embedding_outputs(expected_zs, second_moment_zs, S_ppca, posterior_info["mean_c"], basis_size)
+        ) = _build_ppca_embedding_outputs(
+            particles["mean"],
+            particles["second_moment"],
+            particles["mean_c"],
+            basis_size,
+            latent_size,
+            eigenvalues=S_ppca,
+            likelihood=(particles["likelihood_mean"], particles["likelihood_precision"]),
+        )
+        embedding_source = "em_particle_posteriors"
+    elif use_em_posteriors:
+        # The EM posteriors (z, c) are consistent with each other; re-profiling the contrast would
+        # discard the logdet correction and over-estimate it.
+        logger.info("PPCA: embedding from the EM posteriors%s", " (cross-fitted)" if crossfitted else "")
+        (
+            latent_coords,
+            latent_coords_noreg,
+            latent_precision,
+            latent_precision_noreg,
+            contrasts,
+            contrasts_noreg,
+        ) = _build_ppca_embedding_outputs(
+            *_em_posteriors_in_dataset_order(
+                dataset,
+                expected_zs,
+                second_moment_zs,
+                posterior_info["mean_c"],
+            ),
+            basis_size,
+            latent_size,
+            eigenvalues=S_ppca,
+            likelihood=(
+                None
+                if posterior_info.get("likelihood_mean") is None
+                else _em_posteriors_in_dataset_order(
+                    dataset,
+                    posterior_info["likelihood_mean"],
+                    posterior_info["likelihood_precision"],
+                )
+            ),
+        )
         embedding_source = "em_posteriors"
     else:
         # Default: re-profile contrasts via the embedding grid search.
@@ -1272,12 +1852,13 @@ def _run_ppca_refinement(
         # ── Optional: truncate trailing PCs at embed time (off by default) ──
         s_for_embed = np.asarray(S_ppca, dtype=np.float32).copy()
         eff_zdim = int(getattr(args, "ppca_effective_zdim", 0))
-        if eff_zdim > 0 and eff_zdim < basis_size:
-            s_for_embed[eff_zdim:] = 1e-12
+        if eff_zdim > 0 and eff_zdim < latent_size:
+            # Complement-mask components come first; truncate within the focus block only.
+            s_for_embed[basis_size - latent_size + eff_zdim :] = 1e-12
             logger.info(
                 "PPCA: --ppca-effective-zdim=%d; floored trailing %d eigenvalues for embedding",
                 eff_zdim,
-                basis_size - eff_zdim,
+                latent_size - eff_zdim,
             )
 
         s = {"rescaled": s_for_embed, "real": None}
@@ -1293,7 +1874,7 @@ def _run_ppca_refinement(
             u,
             s,
             dataset,
-            np.asarray(focus_masks[-1], dtype=np.float32),
+            np.asarray(solvent_mask if len(focus_masks) > 1 else focus_masks[-1], dtype=np.float32),
             options,
             gpu_memory,
             focus_masks,
@@ -1325,6 +1906,8 @@ def _run_ppca_refinement(
         "iteration_data": iteration_data,
         "prior_info": prior_info,
         "basis_size": basis_size,
+        "latent_size": latent_size,
+        "pcs_per_mask": pcs_per_mask,
         "contrast_mode": contrast_mode,
         "prior_mode": "hybrid_shell",
         "downsample": {
@@ -1335,6 +1918,7 @@ def _run_ppca_refinement(
             "fitting_voxel_size_angstrom": fitting_voxel_size,
         },
         "embedding_source": embedding_source,
+        "crossfit": None if posterior_info is None else posterior_info.get("crossfit"),
         "latent_coords": latent_coords,
         "latent_coords_noreg": latent_coords_noreg,
         "latent_precision": latent_precision,
@@ -1350,8 +1934,50 @@ def _run_ppca_refinement(
 # ---------------------------------------------------------------------------
 
 
+def resolve_estimator_defaults(args):
+    """Fill in the options whose default depends on the estimator; an option given explicitly is kept.
+
+    PPCA (``--use-ppca``, the default) runs with the variational E-step, the cross-fitted latent
+    model with its noise scale, one prior variance per component and shell, the contrast on the
+    mean only in the fit of the components, and the zero frequency ignored: the configuration validated against the covariance estimator on synthetic and real data
+    (docs/guide/pipeline.md). The covariance estimator (``--no-use-ppca``) keeps the zero frequency and
+    has no PPCA options. Both estimators take premultiplied images (``--premultiplied-ctf``). Called at
+    the start of :func:`standard_recovar_pipeline`; idempotent.
+    """
+    if getattr(args, "use_ppca", None) is None:
+        args.use_ppca = True
+    ppca = bool(args.use_ppca)
+    defaults = (
+        ("ignore_zero_frequency", lambda: ppca),
+        ("ppca_loading_uncertainty", lambda: ppca),
+        ("ppca_crossfit", lambda: ppca),
+        ("ppca_crossfit_noise_scale", lambda: bool(args.ppca_crossfit)),
+        ("ppca_pc_prior", lambda: "ml" if args.ppca_loading_uncertainty else "shared"),
+        ("ppca_fit_contrast", lambda: "mean" if args.ppca_loading_uncertainty else "particle"),
+    )
+    for name, default in defaults:
+        if getattr(args, name, None) is None:
+            setattr(args, name, default())
+    if not ppca:
+        given = [
+            name
+            for name in ("ppca_loading_uncertainty", "ppca_crossfit", "ppca_crossfit_noise_scale")
+            if getattr(args, name)
+        ]
+        if given or args.ppca_pc_prior != "shared":
+            raise ValueError(
+                "PPCA options given with --no-use-ppca: "
+                + ", ".join(
+                    f"--{name.replace('_', '-')}"
+                    for name in given + (["ppca_pc_prior"] if args.ppca_pc_prior != "shared" else [])
+                )
+            )
+    return args
+
+
 def standard_recovar_pipeline(args):
     st_time = time.time()
+    resolve_estimator_defaults(args)
 
     # --- Auto-convert RELION5 tomo data if --tomograms is provided ---
     if getattr(args, "tomograms", None) is not None:
@@ -1389,8 +2015,8 @@ def standard_recovar_pipeline(args):
     has_gpu = utils.jax_has_gpu()
     if getattr(args, "use_ppca", False) and (not has_gpu):
         raise ValueError(
-            "--use-ppca currently requires a CUDA GPU. "
-            "The PPCA E/M-step path uses CUDA FFI backprojection kernels and does not yet support CPU-only runs."
+            "PPCA (--use-ppca, the default estimator) requires a CUDA GPU: its E/M steps use the CUDA FFI "
+            "backprojection kernels. Pass --no-use-ppca to run the covariance estimator on the CPU."
         )
 
     if (not args.accept_cpu) and (not has_gpu):
@@ -1593,7 +2219,9 @@ def standard_recovar_pipeline(args):
         options.contrast = "contrast_qr"
 
     # Per-image amplitude scaling correction (called "contrast" internally,
-    # "per_image_scale" in cryoSPARC).
+    # "per_image_scale" in cryoSPARC). For tilt series the contrast is a property of the particle
+    # by default: one value shared by its tilt images, like its latent coordinates.
+    args.shared_contrast_across_tilts = _resolve_shared_tilt_contrast(args)
     if args.shared_contrast_across_tilts:
         options.contrast += "_shared"
         logger.info("Setting contrast to shared")
@@ -1624,7 +2252,8 @@ def standard_recovar_pipeline(args):
             contrasts_for_second /= np.mean(contrasts_for_second)
             # Embedding returns contrasts in original dataset order (no halfset reordering needed).
             ds.set_contrasts(contrasts_for_second)
-            options.contrast = "contrast"
+            # The repeat estimates the contrast left after the first pass, per particle as before.
+            options.contrast = "contrast_shared" if args.shared_contrast_across_tilts else "contrast"
 
         ##TODO: mean functions return a dict with volume sized arrays.
         ## I think none of them are on gpu which is good (nothing should be on gpu that absolutely has to be)
@@ -1812,6 +2441,9 @@ def standard_recovar_pipeline(args):
         n_pcs_to_keep = np.max(np.append(options.zs_dim_to_test, 50))
 
         if getattr(args, "use_ppca", False):
+            zdim_for_rest = _resolve_ppca_pcs_per_mask(
+                args, num_foc_masks, int(np.max(options.zs_dim_to_test)), zdim_for_rest
+            )[0]
             ppca_result = _run_ppca_refinement(
                 ds,
                 means,
@@ -1824,6 +2456,7 @@ def standard_recovar_pipeline(args):
                 focus_masks,
                 zdim_for_rest,
                 solvent_mask=volume_mask,
+                mean_noise_variance=noise_var_from_hf,
             )
             u = {"rescaled": ppca_result["u_rescaled"], "real": None}
             s = {"rescaled": ppca_result["s_rescaled"], "real": None}
@@ -1840,6 +2473,8 @@ def standard_recovar_pipeline(args):
             est_contrasts_noreg = ppca_result["contrasts_noreg"]
             ppca_info = {
                 "basis_size": int(ppca_result["basis_size"]),
+                "latent_size": int(ppca_result["latent_size"]),
+                "pcs_per_mask": [int(x) for x in ppca_result["pcs_per_mask"]],
                 "contrast_mode": ppca_result["contrast_mode"],
                 "prior_mode": ppca_result["prior_mode"],
                 "downsample": ppca_result["downsample"],
@@ -1851,6 +2486,14 @@ def standard_recovar_pipeline(args):
                 "ppca_refitb_inner_iters": int(getattr(args, "ppca_refitb_inner_iters", 3)),
                 "ppca_refitb_kappa": float(getattr(args, "ppca_refitb_kappa", 0.0)),
                 "ppca_effective_zdim": int(getattr(args, "ppca_effective_zdim", 0)),
+                "ppca_crossfit": ppca_result["crossfit"],
+                "ppca_pc_prior": str(getattr(args, "ppca_pc_prior", "shared")),
+                "ppca_pc_prior_start": int(getattr(args, "ppca_pc_prior_start", 4)),
+                "ppca_tilt_latent": str(getattr(args, "ppca_tilt_latent", None)),
+                "ppca_fit_contrast": str(getattr(args, "ppca_fit_contrast", None) or "particle"),
+                "ppca_pc_prior_update": str(getattr(args, "ppca_pc_prior_update", None)),
+                "ppca_fit_mean": str(getattr(args, "ppca_fit_mean", None)),
+                "ppca_prior_mean": str(getattr(args, "ppca_prior_mean", None)),
                 "embedding_source": ppca_result["embedding_source"],
             }
         else:
@@ -2032,6 +2675,28 @@ def standard_recovar_pipeline(args):
             latent_precision_noreg[key] = latent_precision_noreg[key][:, zdim_for_rest:, zdim_for_rest:]
         u["rescaled"] = u["rescaled"][:, zdim_for_rest:]
         s["rescaled"] = s["rescaled"][zdim_for_rest:]
+
+    if getattr(args, "use_ppca", False) and len(args.zdim) > 1:
+        (
+            latent_coords,
+            latent_coords_noreg,
+            latent_precision,
+            latent_precision_noreg,
+            est_contrasts,
+            est_contrasts_noreg,
+        ) = _leading_marginal_embeddings(
+            (
+                latent_coords,
+                latent_coords_noreg,
+                latent_precision,
+                latent_precision_noreg,
+                est_contrasts,
+                est_contrasts_noreg,
+            ),
+            s["rescaled"],
+            args.zdim,
+        )
+        logger.info("PPCA: embeddings of zdim %s are the leading marginals of zdim %d", args.zdim[:-1], args.zdim[-1])
 
     # --- Save volumes ---
     paths.ensure_volumes_dir()
