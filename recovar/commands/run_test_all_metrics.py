@@ -13,7 +13,6 @@ import numpy as np
 
 import recovar.core.fourier_transform_utils as fourier_transform_utils
 from recovar import perf_tracking, utils
-from recovar.commands import compute_state, pipeline
 from recovar.output import metrics, output, plot_utils
 from recovar.simulation import simulator, synthetic_dataset
 
@@ -90,6 +89,17 @@ def _gpu_name():
 # One implementation, shared with the performance checks of the tests (recovar/perf_tracking.py).
 _perf_snapshot = perf_tracking.perf_snapshot
 _stage_perf = perf_tracking.stage_perf
+
+
+def _run_recovar_command(command, cli_args):
+    """Run ``recovar <command> <cli_args>`` in its own process, as a user does.
+
+    The GPU allocator reports only the highest use since its process started. A stage that runs in
+    this process after one that used more memory therefore has no exact peak, only what the sampling
+    thread happened to see (``perf_tracking.stage_perf``). In its own process the stage's peak is the
+    allocator's own number.
+    """
+    perf_tracking.run_tracked_subprocess([sys.executable, "-m", "recovar.command_line", command, *cli_args], check=True)
 
 
 # ---------------------------------------------------------------------------
@@ -902,12 +912,10 @@ def main():
     if args.new_noise_est:
         cmd.append("--new-noise-est")
 
-    pipeline_parser = pipeline.add_args(argparse.ArgumentParser())
-    pipeline_args = pipeline_parser.parse_args(cmd)
-    logger.info("\nRunning pipeline, as if:")
-    logger.info("recovar %s", " ".join(cmd))
+    logger.info("\nRunning pipeline:")
+    logger.info("recovar pipeline %s", " ".join(cmd))
     _snap_before_pipeline = _perf_snapshot()
-    pipeline.standard_recovar_pipeline(pipeline_args)
+    _run_recovar_command("pipeline", cmd)
     perf["pipeline"] = _stage_perf(_snap_before_pipeline, _perf_snapshot())
 
     pipeline_output_dir = os.path.join(dataset_dir, "pipeline_output")
@@ -939,7 +947,6 @@ def main():
     latent_points_path = os.path.join(dataset_dir, "latent_points.txt")
     np.savetxt(latent_points_path, zs_assignment)
 
-    cs_parser = compute_state.add_args(argparse.ArgumentParser())
     cmd = [
         f"{dataset_dir}/pipeline_output",
         "-o",
@@ -948,12 +955,10 @@ def main():
         latent_points_path,
         "--save-all-estimates",
     ]
-    cs_args = cs_parser.parse_args(cmd)
-
-    logger.info("\nRunning compute_state, as if:")
+    logger.info("\nRunning compute_state:")
     logger.info("recovar compute_state %s", " ".join(cmd))
     _snap_before_cs = _perf_snapshot()
-    compute_state.compute_state(cs_args)
+    _run_recovar_command("compute_state", cmd)
     perf["compute_state"] = _stage_perf(_snap_before_cs, _perf_snapshot())
 
     # Metrics and plots

@@ -153,6 +153,31 @@ def test_run_tracked_subprocess_collects_the_report_of_a_real_child(monkeypatch)
     assert perf_tracking._take_child_peaks() == {"gpu": 0, "cpu": result.cpu_peak_bytes, "gpu_reserved": 5 * _GB}
 
 
+def test_run_tracked_subprocess_passes_the_reports_on_when_it_is_tracked_itself(tmp_path, monkeypatch):
+    """A tracked command that runs tracked commands must not hide their peaks from its own tracker."""
+    monkeypatch.setattr(perf_tracking, "read_nvidia_smi_gpu_bytes", lambda env=None: 0)
+    outer_dir = tmp_path / "outer"
+    monkeypatch.setenv(perf_tracking.PERF_REPORT_DIR_ENV, str(outer_dir))
+
+    def _run(*_args, **kwargs):
+        inner_dir = kwargs["env"][perf_tracking.PERF_REPORT_DIR_ENV]
+        assert inner_dir != str(outer_dir)
+        report = {"pid": 4242, "gpu_peak_bytes": 31 * _GB, "cpu_peak_rss_bytes": 9 * _GB}
+        with open(os.path.join(inner_dir, "4242.json"), "w") as f:
+            json.dump(report, f)
+        return subprocess.CompletedProcess(args=[], returncode=0)
+
+    monkeypatch.setattr(perf_tracking.subprocess, "run", _run)
+    perf_tracking._take_child_peaks()
+
+    result = perf_tracking.run_tracked_subprocess(["a-command"])
+
+    assert result.gpu_peak_bytes == 31 * _GB
+    (passed_on,) = perf_tracking.read_exit_reports(str(outer_dir))
+    assert (passed_on["pid"], passed_on["gpu_peak_bytes"], passed_on["cpu_peak_rss_bytes"]) == (4242, 31 * _GB, 9 * _GB)
+    perf_tracking._take_child_peaks()
+
+
 def test_exit_report_of_a_child_that_fails(tmp_path):
     env = {
         **os.environ,

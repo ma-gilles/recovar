@@ -257,6 +257,25 @@ def install_exit_report() -> None:
         atexit.register(_write_exit_report, report_dir)
 
 
+def _forward_exit_reports(reports: list[dict], report_dir: str) -> None:
+    """Pass the reports of this process's children on to the process that tracks this one.
+
+    ``run_tracked_subprocess`` gives each child a report directory of its own. A tracked command
+    that itself runs tracked commands would otherwise hide their peaks from its own tracker.
+    Must never raise.
+    """
+    try:
+        os.makedirs(report_dir, exist_ok=True)
+        for report in reports:
+            name = f"{int(report['pid'])}.json"
+            tmp_path = os.path.join(report_dir, f".{name}.tmp")
+            with open(tmp_path, "w") as f:
+                json.dump(report, f)
+            os.replace(tmp_path, os.path.join(report_dir, name))
+    except Exception:
+        pass
+
+
 def read_exit_reports(report_dir: str) -> list[dict]:
     reports = []
     try:
@@ -333,9 +352,10 @@ def run_tracked_subprocess(*popenargs, poll_interval_s: float = 1.0, **kwargs):
     The child (and its own Python children) report their allocator peak and peak resident memory
     at exit, through ``RECOVAR_PERF_REPORT_DIR``. The card is polled with ``nvidia-smi`` meanwhile
     for the reserved memory. The result gains ``gpu_peak_bytes``, ``cpu_peak_bytes`` and
-    ``gpu_reserved_peak_bytes``.
+    ``gpu_reserved_peak_bytes``. If this process is itself tracked, the reports are passed on.
     """
     env = dict(kwargs.get("env") or os.environ)
+    own_report_dir = os.environ.get(PERF_REPORT_DIR_ENV)
     report_dir = tempfile.mkdtemp(prefix="recovar_perf_")
     env[PERF_REPORT_DIR_ENV] = report_dir
     kwargs["env"] = env
@@ -358,6 +378,8 @@ def run_tracked_subprocess(*popenargs, poll_interval_s: float = 1.0, **kwargs):
         poll_thread.join(timeout=max(6.0, 2 * poll_interval_s))
         reports = read_exit_reports(report_dir)
         shutil.rmtree(report_dir, ignore_errors=True)
+        if own_report_dir:
+            _forward_exit_reports(reports, own_report_dir)
         gpu_peak = max((r.get("gpu_peak_bytes", 0) for r in reports), default=0)
         cpu_peak = max((r.get("cpu_peak_rss_bytes", 0) for r in reports), default=0)
         _record_child_peaks(gpu=gpu_peak, cpu=cpu_peak, gpu_reserved=reserved["bytes"])
