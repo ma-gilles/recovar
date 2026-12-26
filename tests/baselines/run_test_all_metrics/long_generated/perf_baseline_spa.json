@@ -5,7 +5,7 @@
       "cpu": "x86_64",
       "hostname": "della-h19g2,della-h20g1,della-h21g2"
     },
-    "code_version": "0083a8f5f,c1d181ec5",
+    "code_version": "9470e2bbd",
     "package_versions": {
       "jax": "0.9.0.1",
       "jaxlib": "0.9.0.1",
@@ -15,38 +15,38 @@
     },
     "stages": {
       "dataset_generation": {
-        "wall_seconds": 137.83,
-        "peak_cpu_memory_gb": 13.966,
+        "wall_seconds": 136.97,
+        "peak_cpu_memory_gb": 13.962,
         "peak_gpu_memory_gb": 4.916,
-        "n_runs": 6,
-        "wall_seconds_min": 130.58,
-        "wall_seconds_max": 152.15
+        "n_runs": 3,
+        "wall_seconds_min": 132.09,
+        "wall_seconds_max": 142.5
       },
       "pipeline": {
-        "wall_seconds": 702.88,
-        "peak_cpu_memory_gb": 73.753,
+        "wall_seconds": 681.94,
+        "peak_cpu_memory_gb": 88.719,
         "peak_gpu_memory_gb": 40.358,
-        "n_runs": 6,
-        "wall_seconds_min": 679.07,
-        "wall_seconds_max": 812.72
+        "n_runs": 3,
+        "wall_seconds_min": 675.2,
+        "wall_seconds_max": 689.77,
+        "peak_gpu_reserved_gb": 83.942
       },
       "compute_state": {
-        "wall_seconds": 199.09,
-        "peak_cpu_memory_gb": 46.099,
-        "peak_gpu_memory_gb": 26.36,
-        "n_runs": 6,
-        "wall_seconds_min": 196.02,
-        "wall_seconds_max": 211.63,
-        "peak_gpu_memory_sampled": true
+        "wall_seconds": 175.43,
+        "peak_cpu_memory_gb": 25.08,
+        "peak_gpu_memory_gb": 44.563,
+        "n_runs": 3,
+        "wall_seconds_min": 172.01,
+        "wall_seconds_max": 176.31,
+        "peak_gpu_reserved_gb": 78.854
       },
       "metrics": {
-        "wall_seconds": 26.8,
-        "peak_cpu_memory_gb": 42.936,
-        "peak_gpu_memory_gb": 3.882,
-        "n_runs": 6,
-        "wall_seconds_min": 25.99,
-        "wall_seconds_max": 50.46,
-        "peak_gpu_memory_sampled": true
+        "wall_seconds": 33.35,
+        "peak_cpu_memory_gb": 17.155,
+        "peak_gpu_memory_gb": 6.845,
+        "n_runs": 3,
+        "wall_seconds_min": 32.24,
+        "wall_seconds_max": 33.97
       }
     }
   },
@@ -54,9 +54,9 @@
     "hardware": {
       "gpu_name": "NVIDIA A100-SXM4-80GB",
       "cpu": "x86_64",
-      "hostname": "della-l07g6,della-l08g1,della-l08g6,della-l09g3,della-l09g5,della-l09g6"
+      "hostname": "della-l07g2,della-l07g5,della-l08g2"
     },
-    "code_version": "0083a8f5f,c1d181ec5",
+    "code_version": "9470e2bbd",
     "package_versions": {
       "jax": "0.9.0.1",
       "jaxlib": "0.9.0.1",
@@ -66,38 +66,38 @@
     },
     "stages": {
       "dataset_generation": {
-        "wall_seconds": 132.49,
-        "peak_cpu_memory_gb": 13.903,
+        "wall_seconds": 134.96,
+        "peak_cpu_memory_gb": 13.905,
         "peak_gpu_memory_gb": 4.916,
-        "n_runs": 6,
-        "wall_seconds_min": 125.89,
-        "wall_seconds_max": 136.39
+        "n_runs": 3,
+        "wall_seconds_min": 127.39,
+        "wall_seconds_max": 137.98
       },
       "pipeline": {
-        "wall_seconds": 805.81,
-        "peak_cpu_memory_gb": 75.305,
+        "wall_seconds": 794.18,
+        "peak_cpu_memory_gb": 87.903,
         "peak_gpu_memory_gb": 40.358,
-        "n_runs": 6,
-        "wall_seconds_min": 782.81,
-        "wall_seconds_max": 824.29
+        "n_runs": 3,
+        "wall_seconds_min": 791.49,
+        "wall_seconds_max": 834.21,
+        "peak_gpu_reserved_gb": 83.182
       },
       "compute_state": {
-        "wall_seconds": 229.48,
-        "peak_cpu_memory_gb": 47.483,
-        "peak_gpu_memory_gb": 25.442,
-        "n_runs": 6,
-        "wall_seconds_min": 220.83,
-        "wall_seconds_max": 241.26,
-        "peak_gpu_memory_sampled": true
+        "wall_seconds": 229.79,
+        "peak_cpu_memory_gb": 24.657,
+        "peak_gpu_memory_gb": 30.468,
+        "n_runs": 3,
+        "wall_seconds_min": 221.7,
+        "wall_seconds_max": 237.02,
+        "peak_gpu_reserved_gb": 68.016
       },
       "metrics": {
-        "wall_seconds": 31.35,
-        "peak_cpu_memory_gb": 44.328,
-        "peak_gpu_memory_gb": 3.482,
-        "n_runs": 6,
-        "wall_seconds_min": 29.55,
-        "wall_seconds_max": 35.48,
-        "peak_gpu_memory_sampled": true
+        "wall_seconds": 36.61,
+        "peak_cpu_memory_gb": 17.039,
+        "peak_gpu_memory_gb": 6.845,
+        "n_runs": 3,
+        "wall_seconds_min": 36.33,
+        "wall_seconds_max": 37.95
       }
     }
   }

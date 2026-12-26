@@ -3,9 +3,9 @@
     "hardware": {
       "gpu_name": "NVIDIA A100-SXM4-80GB",
       "cpu": "x86_64",
-      "hostname": "della-l07g6,della-l08g1,della-l08g6,della-l09g3,della-l09g5,della-l09g6"
+      "hostname": "della-l07g2,della-l07g5,della-l08g2"
     },
-    "code_version": "0083a8f5f,c1d181ec5",
+    "code_version": "9470e2bbd",
     "package_versions": {
       "jax": "0.9.0.1",
       "jaxlib": "0.9.0.1",
@@ -15,12 +15,12 @@
     },
     "stages": {
       "compute_state": {
-        "wall_seconds": 67.86,
-        "peak_cpu_memory_gb": 4.267,
+        "wall_seconds": 68.1,
+        "peak_cpu_memory_gb": 4.441,
         "peak_gpu_memory_gb": 3.887,
-        "n_runs": 6,
-        "wall_seconds_min": 67.29,
-        "wall_seconds_max": 84.01,
+        "n_runs": 3,
+        "wall_seconds_min": 67.85,
+        "wall_seconds_max": 69.1,
         "peak_gpu_reserved_gb": 6.932
       }
     }
@@ -31,7 +31,7 @@
       "cpu": "x86_64",
       "hostname": "della-h19g2,della-h20g1,della-h21g2"
     },
-    "code_version": "0083a8f5f,c1d181ec5",
+    "code_version": "9470e2bbd",
     "package_versions": {
       "jax": "0.9.0.1",
       "jaxlib": "0.9.0.1",
@@ -41,12 +41,12 @@
     },
     "stages": {
       "compute_state": {
-        "wall_seconds": 59.17,
-        "peak_cpu_memory_gb": 3.995,
+        "wall_seconds": 57.66,
+        "peak_cpu_memory_gb": 4.374,
         "peak_gpu_memory_gb": 3.887,
-        "n_runs": 6,
-        "wall_seconds_min": 53.58,
-        "wall_seconds_max": 67.08,
+        "n_runs": 3,
+        "wall_seconds_min": 54.64,
+        "wall_seconds_max": 57.86,
         "peak_gpu_reserved_gb": 7.316
       }
     }
