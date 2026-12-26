@@ -359,6 +359,8 @@ def median_perf_record(records: list[dict]) -> dict:
         reserved = [v["peak_gpu_reserved_gb"] for v in values if "peak_gpu_reserved_gb" in v]
         if reserved:
             stages[name]["peak_gpu_reserved_gb"] = round(statistics.median(reserved), 3)
+        if any(v.get("peak_gpu_memory_sampled") for v in values):
+            stages[name]["peak_gpu_memory_sampled"] = True
     last = records[-1]
     hosts = sorted({r.get("hardware", {}).get("hostname", "unknown") for r in records})
     return {

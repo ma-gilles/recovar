@@ -536,17 +536,18 @@ def test_pipeline_spa_with_ind_regression(tmp_path):
         ind=ind,
     )
 
+    # Before the quality comparison, so that a run that fails it still leaves its performance record.
+    perf_stages = {"pipeline_spa_with_ind": stage_perf(snap_before, perf_snapshot())}
+    perf_record = build_perf_record(perf_stages)
+    perf_baseline_path = str(_REPO_ROOT / "tests" / "baselines" / "pipeline_with_indices" / "perf_baseline_spa.json")
+    check_perf_regression(perf_record, perf_baseline_path, "test_pipeline_spa_with_ind")
+
     _compare_against_baseline(
         current=metrics,
         baseline_path=baseline_json,
         tol_frac=tol_frac,
         title="SPA Pipeline With --ind",
     )
-
-    perf_stages = {"pipeline_spa_with_ind": stage_perf(snap_before, perf_snapshot())}
-    perf_record = build_perf_record(perf_stages)
-    perf_baseline_path = str(_REPO_ROOT / "tests" / "baselines" / "pipeline_with_indices" / "perf_baseline_spa.json")
-    check_perf_regression(perf_record, perf_baseline_path, "test_pipeline_spa_with_ind")
 
 
 # ---------------------------------------------------------------------------
@@ -684,16 +685,17 @@ def test_pipeline_cryo_et_with_particle_ind_regression(tmp_path):
     all_metrics = {**particle_metrics}
     assert all_metrics, "no metrics were computed; check simulation_info and pipeline output"
 
-    _compare_against_baseline(
-        current=all_metrics,
-        baseline_path=baseline_json,
-        tol_frac=tol_frac,
-        title="Cryo-ET Pipeline With --particle-ind",
-    )
-
+    # Before the quality comparison, so that a run that fails it still leaves its performance record.
     perf_stages = {"pipeline_cryo_et_with_particle_ind": stage_perf(snap_before, perf_snapshot())}
     perf_record = build_perf_record(perf_stages)
     perf_baseline_path = str(
         _REPO_ROOT / "tests" / "baselines" / "pipeline_with_indices" / "perf_baseline_cryo_et.json"
     )
     check_perf_regression(perf_record, perf_baseline_path, "test_pipeline_cryo_et_with_particle_ind")
+
+    _compare_against_baseline(
+        current=all_metrics,
+        baseline_path=baseline_json,
+        tol_frac=tol_frac,
+        title="Cryo-ET Pipeline With --particle-ind",
+    )

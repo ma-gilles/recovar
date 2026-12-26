@@ -187,6 +187,10 @@ def stage_perf(before: dict, after: dict, name: str = "") -> dict:
     Otherwise an earlier stage went higher, and the stage peak is the highest of the samples and
     of the two ends. The peaks of the subprocesses the stage ran are then taken into account.
 
+    A peak that comes from the samples is a lower bound: an allocation that lives between two
+    samples is missed, and the same stage has read 15, 26 and 31 GB in three runs. Such a stage
+    carries ``peak_gpu_memory_sampled: True``.
+
     ``peak_gpu_reserved_gb`` is present only when a subprocess ran: the highest ``nvidia-smi``
     reading of the card meanwhile.
     """
@@ -199,14 +203,18 @@ def stage_perf(before: dict, after: dict, name: str = "") -> dict:
     )
     if after["gpu_peak_bytes"] > before["gpu_peak_bytes"]:
         gpu_peak = after["gpu_peak_bytes"]
+        sampled = False
     else:
         gpu_peak = max(before["gpu_bytes_in_use"], after["gpu_bytes_in_use"], after.get("sampled_gpu_peak_bytes", 0))
+        sampled = gpu_peak > after.get("child_gpu_peak_bytes", 0)
     gpu_peak = max(gpu_peak, after.get("child_gpu_peak_bytes", 0))
     perf = {
         "wall_seconds": round(wall, 2),
         "peak_cpu_memory_gb": round(cpu_peak / 1e9, 3),
         "peak_gpu_memory_gb": round(gpu_peak / 1e9, 3),
     }
+    if sampled:
+        perf["peak_gpu_memory_sampled"] = True
     if after.get("gpu_reserved_peak_bytes", 0):
         perf["peak_gpu_reserved_gb"] = round(after["gpu_reserved_peak_bytes"] / 1e9, 3)
     return perf

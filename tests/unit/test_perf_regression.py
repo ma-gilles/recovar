@@ -78,6 +78,15 @@ def test_metric_changes_ignores_a_short_stage_that_is_a_few_seconds_slower(monke
     assert long["regressed"]
 
 
+def test_median_perf_record_keeps_the_sampled_mark():
+    records = [
+        {"hardware": {"gpu_name": "GPU A"}, "stages": {"metrics": dict(_stage(20.0, gpu), **mark)}}
+        for gpu, mark in [(15.0, {"peak_gpu_memory_sampled": True}), (26.4, {}), (15.0, {})]
+    ]
+
+    assert perf_regression.median_perf_record(records)["stages"]["metrics"]["peak_gpu_memory_sampled"] is True
+
+
 def test_metric_changes_does_not_compare_memory_with_an_empty_baseline():
     changes = {c["metric"]: c for c in perf_regression.metric_changes(_stage(1.0, 70.0, 40.0), _stage(1.0, 0.0, 0.4))}
 

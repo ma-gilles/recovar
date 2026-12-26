@@ -26,7 +26,20 @@ def test_stage_perf_takes_the_sampled_peak_when_an_earlier_stage_went_higher():
     before = _snap(in_use=1 * _GB, peak=40 * _GB)
     after = _snap(in_use=1 * _GB, peak=40 * _GB, sampled_gpu_peak_bytes=6 * _GB)
 
-    assert perf_tracking.stage_perf(before, after)["peak_gpu_memory_gb"] == 6.0
+    perf = perf_tracking.stage_perf(before, after)
+
+    assert perf["peak_gpu_memory_gb"] == 6.0
+    assert perf["peak_gpu_memory_sampled"] is True
+
+
+def test_stage_perf_peak_of_a_subprocess_is_not_a_sampled_one():
+    before = _snap(in_use=1 * _GB, peak=40 * _GB)
+    after = _snap(in_use=1 * _GB, peak=40 * _GB, sampled_gpu_peak_bytes=2 * _GB, child_gpu_peak_bytes=30 * _GB)
+
+    perf = perf_tracking.stage_perf(before, after)
+
+    assert perf["peak_gpu_memory_gb"] == 30.0
+    assert "peak_gpu_memory_sampled" not in perf
 
 
 def test_stage_perf_cpu_peak_is_not_the_two_ends_only():
