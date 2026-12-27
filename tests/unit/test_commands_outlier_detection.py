@@ -472,6 +472,38 @@ def test_anomaly_detection_does_not_depend_on_the_scale_of_the_embedding(tmp_pat
     assert set(range(160, 164)) <= set(unit[1].tolist())
 
 
+def test_anomaly_detection_does_not_depend_on_the_signs_of_the_components(tmp_path):
+    """Two PPCA runs of the SPA outlier test set returned the same embedding up to the signs of the
+    components (rounding decides them), and the isolation forest, which is not mirror symmetric for a
+    fixed seed, flagged 1127 and 869 particles (2026-12-27)."""
+    rng = np.random.default_rng(5)
+    inliers = rng.normal(size=(1500, 4)) * np.array([3.0, 2.0, 1.0, 1.0])
+    inliers[:, 1] = rng.gamma(2.0, 1.0, size=1500)
+    outliers = rng.normal(size=(150, 4)) + np.array([9.0, 0.0, 3.0, 0.0])
+    zs = np.concatenate([inliers, outliers]).astype(np.float32)
+    indices = np.arange(zs.shape[0])
+    outlier_cmd.plot_anomaly_detection_results(zs, indices, str(tmp_path / "reference"))
+    reference = _consensus(tmp_path / "reference")
+    assert 0 < reference[1].size < zs.shape[0]
+    for k, signs in enumerate(([-1, 1, 1, 1], [1, -1, -1, 1], [-1, -1, -1, -1])):
+        folder = tmp_path / f"flipped_{k}"
+        outlier_cmd.plot_anomaly_detection_results(zs * np.array(signs, dtype=np.float32), indices, str(folder))
+        flipped = _consensus(folder)
+        np.testing.assert_array_equal(reference[0], flipped[0])
+        np.testing.assert_array_equal(reference[1], flipped[1])
+
+
+def test_orient_components_gives_every_coordinate_a_non_negative_third_moment():
+    rng = np.random.default_rng(6)
+    zs = rng.gamma(2.0, 1.0, size=(500, 3)).astype(np.float32) * np.array([1.0, -1.0, 1.0], dtype=np.float32)
+    oriented = outlier_cmd._orient_components(zs)
+    assert oriented.dtype == zs.dtype
+    np.testing.assert_array_equal(oriented, zs * np.array([1.0, -1.0, 1.0], dtype=np.float32))
+    centered = oriented - oriented.mean(axis=0)
+    assert np.all((centered**3).mean(axis=0) > 0)
+    np.testing.assert_array_equal(outlier_cmd._orient_components(-zs), oriented)
+
+
 def test_anomaly_detection_marks_every_particle_an_inlier_without_spread(tmp_path):
     zs = np.full((10, 4), 0.5, dtype=np.float32)
     outlier_cmd.plot_anomaly_detection_results(zs, np.arange(10), str(tmp_path))

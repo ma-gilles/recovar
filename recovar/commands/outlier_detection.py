@@ -21,6 +21,27 @@ matplotlib.rcParams["contour.negative_linestyle"] = "solid"
 # Set up logger
 logger = logging.getLogger(__name__)
 
+# Trees of the isolation forest. Its default threshold falls where the scores are dense (it flags about
+# a quarter of a typical embedding), so the Monte Carlo error of the forest decides the points next to
+# it. On the 10,000-image outlier test set, two embeddings that agree to 2e-4 disagree on 4% of the
+# consensus outliers with scikit-learn's default of 100 trees, and on 1% with 1000.
+ISOLATION_FOREST_TREES = 1000
+
+
+def _orient_components(zs):
+    """Flip each coordinate so that its third central moment is not negative.
+
+    The sign of a principal component is arbitrary, and rounding decides it: two runs of the same
+    pipeline return embeddings that differ by the sign of some coordinates. The robust covariance and
+    the local outlier factor do not see the sign. The isolation forest does: with a fixed seed it
+    draws each split at a fixed fraction of the way from the smallest to the largest value of a
+    coordinate, so the mirrored coordinate is split elsewhere and the forest is a different sample.
+    Giving every coordinate the same orientation in every run gives every run the same forest.
+    """
+    centered = zs - zs.mean(axis=0)
+    signs = np.where((centered**3).mean(axis=0) < 0, -1, 1).astype(zs.dtype)
+    return zs * signs
+
 
 def plot_anomaly_detection_results(zs, original_indices, folder_name, save_all_plots=False):
     """
@@ -66,6 +87,8 @@ def plot_anomaly_detection_results(zs, original_indices, folder_name, save_all_p
         mark_all_inliers(f"The embedding has no spread (RMS {spread}).")
         return
     zs = zs / np.asarray(spread, dtype=zs.dtype)
+    # The coordinates the detectors are fitted on; the plots keep the orientation of the embedding.
+    zs_oriented = _orient_components(zs)
 
     # Compute UMAP on valid zs
     umapper = output.umap_latent_space(zs)
@@ -77,7 +100,7 @@ def plot_anomaly_detection_results(zs, original_indices, folder_name, save_all_p
     # Define anomaly detection algorithms
     anomaly_algorithms = [
         # ("Robust covariance", EllipticEnvelope(random_state=42)),  # Will be added later after contamination is calculated
-        ("Isolation Forest", IsolationForest(random_state=42)),
+        ("Isolation Forest", IsolationForest(random_state=42, n_estimators=ISOLATION_FOREST_TREES)),
         ("Local Outlier Factor", LocalOutlierFactor(n_neighbors=lof_n_neighbors)),
     ]
 
@@ -89,9 +112,9 @@ def plot_anomaly_detection_results(zs, original_indices, folder_name, save_all_p
     # Fit each algorithm (excluding Robust Covariance for now) and store predictions
     for name, algorithm in anomaly_algorithms:
         if name == "Local Outlier Factor":
-            y_pred = algorithm.fit_predict(zs)
+            y_pred = algorithm.fit_predict(zs_oriented)
         else:
-            y_pred = algorithm.fit(zs).predict(zs)
+            y_pred = algorithm.fit(zs_oriented).predict(zs_oriented)
         predictions.append(y_pred)
         algorithm_names.append(name)
 
@@ -125,7 +148,7 @@ def plot_anomaly_detection_results(zs, original_indices, folder_name, save_all_p
 
         # Fit Robust Covariance
         name, algorithm = robust_covariance
-        y_pred = algorithm.fit(zs).predict(zs)
+        y_pred = algorithm.fit(zs_oriented).predict(zs_oriented)
         predictions.insert(0, y_pred)
         algorithm_names.insert(0, name)
 
