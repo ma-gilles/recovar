@@ -122,6 +122,40 @@ def test_detect_junk_clusters_flags_low_quality_cluster_and_returns_info(monkeyp
     assert junk_info["method"] == "adaptive_threshold"
 
 
+def test_adaptive_threshold_separates_two_groups_of_scores_whatever_their_rounding(monkeypatch, tmp_path):
+    """A step between two flat groups of scores: every cluster of the lower group is junk.
+
+    The second difference of the sorted scores is as large on one side of the step as on the other,
+    so which of the two is the largest depends on the last digits of the scores.
+    """
+    monkeypatch.setattr(junk_cmd, "create_junk_detection_visualizations", lambda *_args, **_kwargs: None)
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        scores = np.concatenate([np.full(9, 0.007), np.full(31, 0.054)]) + 1e-6 * rng.standard_normal(40)
+        order = rng.permutation(40)
+        fsc_scores = {i: {"halfmap_fsc": scores[k], "vs_mean_fsc": scores[k]} for i, k in enumerate(order)}
+        fsc_auc_scores = {i: {"halfmap_auc": scores[k], "vs_mean_auc": scores[k]} for i, k in enumerate(order)}
+        junk_clusters, _ = junk_cmd.detect_junk_clusters(
+            fsc_scores=fsc_scores,
+            fsc_auc_scores=fsc_auc_scores,
+            output_folder=str(tmp_path),
+            zdim_key=4,
+            method="adaptive_threshold",
+            min_junk_fraction=0.0,
+            max_junk_fraction=1.0,
+        )
+        assert sorted(junk_clusters.tolist()) == sorted(np.flatnonzero(order < 9).tolist())
+
+
+def test_elbow_threshold_is_in_the_larger_gap_at_the_sharpest_bend():
+    # A step: the same threshold from the bend below the step and from the bend above it.
+    assert junk_cmd._elbow_threshold(np.array([0.1, 0.1, 0.1, 0.5, 0.5, 0.5])) == pytest.approx(0.3)
+    assert junk_cmd._elbow_threshold(np.array([0.1, 0.1, 0.1 + 1e-9, 0.5, 0.5, 0.5])) == pytest.approx(0.3)
+    assert junk_cmd._elbow_threshold(np.array([0.1, 0.1, 0.1, 0.5 - 1e-9, 0.5, 0.5])) == pytest.approx(0.3)
+    # A slow rise that turns into a fast one: the threshold is in the first large gap.
+    assert junk_cmd._elbow_threshold(np.array([0.10, 0.11, 0.12, 0.13, 0.90])) == pytest.approx(0.515)
+
+
 def test_detect_junk_clusters_rejects_unknown_method(monkeypatch, tmp_path):
     monkeypatch.setattr(junk_cmd, "create_junk_detection_visualizations", lambda *_args, **_kwargs: None)
     fsc_scores = {0: {"halfmap_fsc": 0.5, "vs_mean_fsc": 0.5}}
