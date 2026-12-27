@@ -1125,6 +1125,55 @@ def _resolve_shared_tilt_contrast(args):
     return bool(shared)
 
 
+def _ppca_fit_shares_the_contrast_of_tilt_images(args):
+    """Whether the PPCA fit has one contrast per particle while one per tilt image is asked for.
+
+    The fit of tilt series with one latent per particle also has one contrast per particle. With
+    ``--no-shared_contrast_across_tilts`` the contrast of each tilt image is estimated only in the
+    embedding, against a mean that every tilt image of a particle entered with the same weight: a
+    tilt image without the particle in it still adds to that mean, and its contrast against the mean
+    it helped to build is too high. With ``--do-over-with-contrast`` the pipeline then takes one more
+    step of the alternation between the contrasts and the mean of the model with one contrast per
+    tilt image: the mean is estimated again with the contrasts found, and the contrasts and the
+    coordinates are estimated again against it (:func:`_embed_again_with_ppca_components`). The
+    components are those of the fit (docs/math/contrast_in_ppca_em.md, "Tilt series").
+    """
+    tilt_series = bool(getattr(args, "tilt_series", False))
+    if not tilt_series or _resolve_shared_tilt_contrast(args):
+        return False
+    if bool(getattr(args, "ppca_embed_use_em_contrasts", False)):
+        return False
+    return _resolve_ppca_fit_options(args, tilt_series).ppca_tilt_latent == "particle"
+
+
+def _embed_again_with_ppca_components(
+    ppca_result, means, dataset, options, gpu_memory, focus_masks, zdim_for_rest, args
+):
+    """Coordinates and contrasts against a new mean, with the components of ``ppca_result``.
+
+    ``dataset`` carries the contrasts of the first embedding in its CTF and ``means`` is the mean
+    estimated with them. Returns a copy of ``ppca_result`` with the six embedding outputs replaced;
+    the contrasts are relative to those in the CTF, as in the second pass of the covariance path.
+    """
+    embedding_inputs = ppca_result.get("embedding_inputs")
+    if embedding_inputs is None:
+        raise RuntimeError(
+            f"the PPCA embedding came from {ppca_result['embedding_source']}, which keeps no components "
+            "to embed against a new mean"
+        )
+    u, s, mask = embedding_inputs
+    names = (
+        "latent_coords",
+        "latent_coords_noreg",
+        "latent_precision",
+        "latent_precision_noreg",
+        "contrasts",
+        "contrasts_noreg",
+    )
+    outputs = _compute_embeddings(means, u, s, dataset, mask, options, gpu_memory, focus_masks, zdim_for_rest, args)
+    return {**ppca_result, **dict(zip(names, outputs, strict=True))}
+
+
 def _resolve_ppca_contrast_mode(args):
     """Resolve the PPCA contrast mode from CLI args."""
     if getattr(args, "ppca_contrast_mode", "auto") != "auto":
@@ -1791,6 +1840,7 @@ def _run_ppca_refinement(
             "the embedding uses the joint components"
         )
 
+    embedding_inputs = None
     if use_particle_posteriors:
         logger.info("PPCA: embedding from the cross-fitted posteriors of the particles")
         particles = posterior_info["particles"]
@@ -1862,6 +1912,8 @@ def _run_ppca_refinement(
             )
 
         s = {"rescaled": s_for_embed, "real": None}
+        embedding_mask = np.asarray(solvent_mask if len(focus_masks) > 1 else focus_masks[-1], dtype=np.float32)
+        embedding_inputs = (u, s, embedding_mask)
         (
             latent_coords,
             latent_coords_noreg,
@@ -1874,7 +1926,7 @@ def _run_ppca_refinement(
             u,
             s,
             dataset,
-            np.asarray(solvent_mask if len(focus_masks) > 1 else focus_masks[-1], dtype=np.float32),
+            embedding_mask,
             options,
             gpu_memory,
             focus_masks,
@@ -1918,6 +1970,7 @@ def _run_ppca_refinement(
             "fitting_voxel_size_angstrom": fitting_voxel_size,
         },
         "embedding_source": embedding_source,
+        "embedding_inputs": embedding_inputs,
         "crossfit": None if posterior_info is None else posterior_info.get("crossfit"),
         "latent_coords": latent_coords,
         "latent_coords_noreg": latent_coords_noreg,
@@ -2208,9 +2261,17 @@ def standard_recovar_pipeline(args):
     # --- Contrast correction repeat logic ---
     n_repeats = 2 if args.do_over_with_contrast else 1
     if getattr(args, "use_ppca", False):
-        if args.do_over_with_contrast:
-            logger.info("PPCA refinement handles contrast inside EM; disabling pipeline do-over loop.")
-        n_repeats = 1
+        if _ppca_fit_shares_the_contrast_of_tilt_images(args):
+            if args.do_over_with_contrast:
+                logger.info(
+                    "PPCA fit with one contrast per particle and one contrast per tilt image asked for: "
+                    "the mean, the contrasts and the coordinates are estimated a second time, with the "
+                    "contrasts of the tilt images in the mean and the components of the fit."
+                )
+        else:
+            if args.do_over_with_contrast:
+                logger.info("PPCA refinement handles contrast inside EM; disabling pipeline do-over loop.")
+            n_repeats = 1
     if args.do_over_with_contrast and not args.correct_contrast:
         logger.warning("Do over with contrast, but contrast correction is off. Setting contrast correction to on")
         args.correct_contrast = True
@@ -2242,6 +2303,7 @@ def standard_recovar_pipeline(args):
     ppca_loadings = None
     ppca_iteration_data = None
     ppca_info = None
+    ppca_result = None
     for repeat in range(n_repeats):
         if repeat == 1:
             ndim = 10 if 10 in options.zs_dim_to_test else int(np.median(options.zs_dim_to_test))
@@ -2444,20 +2506,25 @@ def standard_recovar_pipeline(args):
             zdim_for_rest = _resolve_ppca_pcs_per_mask(
                 args, num_foc_masks, int(np.max(options.zs_dim_to_test)), zdim_for_rest
             )[0]
-            ppca_result = _run_ppca_refinement(
-                ds,
-                means,
-                dilated_volume_mask,
-                options,
-                args,
-                batch_size,
-                gpu_memory,
-                covariance_options,
-                focus_masks,
-                zdim_for_rest,
-                solvent_mask=volume_mask,
-                mean_noise_variance=noise_var_from_hf,
-            )
+            if repeat == 1:
+                ppca_result = _embed_again_with_ppca_components(
+                    ppca_result, means, ds, options, gpu_memory, focus_masks, zdim_for_rest, args
+                )
+            else:
+                ppca_result = _run_ppca_refinement(
+                    ds,
+                    means,
+                    dilated_volume_mask,
+                    options,
+                    args,
+                    batch_size,
+                    gpu_memory,
+                    covariance_options,
+                    focus_masks,
+                    zdim_for_rest,
+                    solvent_mask=volume_mask,
+                    mean_noise_variance=noise_var_from_hf,
+                )
             u = {"rescaled": ppca_result["u_rescaled"], "real": None}
             s = {"rescaled": ppca_result["s_rescaled"], "real": None}
             covariance_cols = None

@@ -1099,6 +1099,68 @@ def test_run_ppca_refinement_ignores_zero_frequency_in_the_fit_not_in_the_prior(
     np.testing.assert_allclose(seen["em"], [2.0e16, 3.0])
 
 
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ({"tilt_series": True, "shared_contrast_across_tilts": False}, True),
+        ({"tilt_series": True, "shared_contrast_across_tilts": None}, False),  # shared by default
+        ({"tilt_series": True, "shared_contrast_across_tilts": True}, False),
+        ({"tilt_series": False, "shared_contrast_across_tilts": False}, False),
+        # The per-image fit has one contrast per tilt image itself.
+        ({"tilt_series": True, "shared_contrast_across_tilts": False, "ppca_tilt_latent": "image"}, False),
+        # The posteriors of the EM are not an embedding against a mean.
+        ({"tilt_series": True, "shared_contrast_across_tilts": False, "ppca_embed_use_em_contrasts": True}, False),
+    ],
+)
+def test_ppca_takes_a_second_pass_only_for_one_contrast_per_tilt_image_with_the_per_particle_fit(given, expected):
+    args = SimpleNamespace(ppca_loading_uncertainty=True, ppca_pc_prior="ml", **given)
+    assert pipeline_cmd._ppca_fit_shares_the_contrast_of_tilt_images(args) is expected
+
+
+def test_embedding_again_keeps_the_components_and_replaces_the_embedding_outputs(monkeypatch):
+    seen = {}
+
+    def fake_compute_embeddings(means, u, s, dataset, mask, options, gpu_memory, focus_masks, zdim_for_rest, args):
+        seen.update(means=means, u=u, s=s, dataset=dataset, mask=mask)
+        return tuple({4: np.full(3, float(i))} for i in range(6))
+
+    monkeypatch.setattr(pipeline_cmd, "_compute_embeddings", fake_compute_embeddings)
+    first = {
+        "embedding_inputs": ("components", "eigenvalues", "mask"),
+        "embedding_source": "compute_embeddings",
+        "W": "loadings",
+        "latent_coords": "first coordinates",
+        "contrasts": "first contrasts",
+    }
+    again = pipeline_cmd._embed_again_with_ppca_components(first, "second mean", "dataset", None, 40, [], 20, None)
+
+    assert seen == {
+        "means": "second mean",
+        "u": "components",
+        "s": "eigenvalues",
+        "dataset": "dataset",
+        "mask": "mask",
+    }
+    assert again["W"] == "loadings"
+    names = (
+        "latent_coords",
+        "latent_coords_noreg",
+        "latent_precision",
+        "latent_precision_noreg",
+        "contrasts",
+        "contrasts_noreg",
+    )
+    for i, name in enumerate(names):
+        np.testing.assert_array_equal(again[name][4], np.full(3, float(i)))
+    assert first["latent_coords"] == "first coordinates"
+
+
+def test_embedding_again_needs_the_components_of_an_embedding_against_the_mean():
+    first = {"embedding_inputs": None, "embedding_source": "em_posteriors"}
+    with pytest.raises(RuntimeError, match="em_posteriors"):
+        pipeline_cmd._embed_again_with_ppca_components(first, "mean", "dataset", None, 40, [], 20, None)
+
+
 def test_ppca_fit_options_follow_the_kind_of_data():
     """Tilt series with the variational E-step: one latent per particle and the three settings that
     fit needs. Everything else keeps the per-image fit; a given option is never replaced."""

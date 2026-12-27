@@ -171,6 +171,25 @@ posteriors of the cross-fit use one latent and one contrast per particle
 (`ppca_crossfit.md`, "Tilt series"), and the pipeline embeds each particle with that
 posterior.
 
+**One contrast per tilt image.** With `--no-shared_contrast_across_tilts` and the per-particle
+fit, the contrast of a tilt image is estimated only in the embedding, against a mean that
+every tilt image entered with the weight of its particle. A tilt image that does not show the
+particle (`pipeline_with_outliers` looks for those by their contrast) is then part of the
+mean it is compared with, and its contrast comes out too high. The pipeline takes one more
+step of the alternation between the contrasts and the mean of the model
+$y_i = c_i A_i(\mu + W z_p) + \varepsilon$: the mean is estimated again with the contrasts
+$c_i$ of the first embedding in the CTF, and the contrasts and coordinates are estimated
+again against it (`_embed_again_with_ppca_components`, the second pass of
+`--do-over-with-contrast`). The loadings $W$ stay those of the fit. On a synthetic set of
+1,429 tilt-series particles in which 1,352 of the 10,000 tilt images show another volume,
+the median contrast of those images goes from 0.20 to 0.09 (0.09 with the covariance
+estimator, which fits twice), and `pipeline_with_outliers` finds 828 and 834 of them in its
+first round in two runs, against 141 without the second pass and 857 with the covariance
+estimator. Fitting the loadings again in the second pass, as the covariance path does, is
+worse: particles of another volume have a low contrast in every tilt image, the second fit
+gives them little weight, and they no longer stand out in the embedding (10 of 143 found by
+the anomaly detection, against 143).
+
 The per-particle fit needs three settings, which are its defaults
 (`_resolve_ppca_fit_options`); without the first two it embeds worse than the per-image fit.
 
@@ -281,4 +300,5 @@ projected-covariance and RefitB refinements.
 | Mean of the E-step statistics | `recovar/ppca/ppca.py:_e_step_half_inner` (`mean_for_statistics`) |
 | Per-particle posteriors (tilt series) | `recovar/ppca/ppca.py:_posteriors_from_statistics` |
 | Shared tilt contrast default | `recovar/commands/pipeline.py:_resolve_shared_tilt_contrast` |
+| Second pass for one contrast per tilt image | `recovar/commands/pipeline.py:_embed_again_with_ppca_components` |
 | Spectral eigendecomp | `recovar/ppca/contrast_posterior.py:_spectral_decomposition` |
