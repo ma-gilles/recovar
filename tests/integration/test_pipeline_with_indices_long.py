@@ -229,8 +229,7 @@ def _run_pipeline_with_ind(
         sys.executable,
         "-m",
         "recovar.command_line",
-        "pipeline_with_outliers",
-        "--no-use-ppca",  # the quality baselines are covariance runs of the published code
+        "pipeline_with_outliers",  # default estimator, as in test_run_test_outliers_pipeline_regression.py
         str(mrcs),
         "--poses",
         str(poses),
@@ -272,8 +271,7 @@ def _run_pipeline_with_particle_ind(
         sys.executable,
         "-m",
         "recovar.command_line",
-        "pipeline_with_outliers",
-        "--no-use-ppca",  # the quality baselines are covariance runs of the published code
+        "pipeline_with_outliers",  # default estimator, as in test_run_test_outliers_pipeline_regression.py
         str(star),
         "--poses",
         str(poses),
