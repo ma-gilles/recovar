@@ -190,10 +190,6 @@ def compute_cluster_fsc_scores(
 
         cluster_center = cluster_centers[cluster_idx]
 
-        # Create temporary directory for this cluster
-        temp_dir = f"/tmp/cluster_{cluster_idx}_reconstruction"
-        os.makedirs(temp_dir, exist_ok=True)
-
         halfmaps = [None, None]
         used_particles = [[], []]  # Track which particles are used for each halfmap
 
@@ -377,12 +373,6 @@ def compute_cluster_fsc_scores(
         logger.info(
             "Cluster %s: FSC=%.3f, AUC=%.3f, vs-mean_FSC=%.3f", cluster_idx, fsc_score, fsc_auc, fsc_vs_mean_score
         )
-
-        # Clean up temporary directory
-        import shutil
-
-        if os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir)
 
     # Save all combined reconstructions in a single stacked file
     if save_reconstructions and output_folder is not None and len(all_combined_reconstructions) > 0:
