@@ -25,11 +25,18 @@ from recovar.perf_tracking import perf_snapshot, run_tracked_subprocess, stage_p
 
 logger = logging.getLogger(__name__)
 
-# Regression thresholds — warn if exceeded (same hardware assumed)
-WALL_TIME_TOL = 0.10  # 10% slower
+# Regression thresholds — warn if exceeded (same GPU model assumed). They come from eighteen runs
+# of the long suite on unchanged code (2026-12-25 to 12-26, nine per GPU model):
+# - Memory peaks repeat within 0.1% on the GPU and within 5% on the host.
+# - Wall time of a stage longer than 30 s repeats within 10% on a quiet node; shorter stages vary
+#   by more. A100 nodes stayed inside 10% and 30 s in every run. H100 nodes were 15 to 32% slower
+#   on several stages at once in three of nine runs (two on della-h19g2, one with two of these
+#   jobs on one node), so a wall-time warning on an H100 that covers many stages calls for a
+#   rerun before it is believed.
+WALL_TIME_TOL = 0.15  # 15% slower
 GPU_MEMORY_TOL = 0.10  # 10% more GPU memory
 CPU_MEMORY_TOL = 0.10  # 10% more CPU memory
-WALL_TIME_MIN_DELTA_S = 0.0  # and at least this many seconds slower
+WALL_TIME_MIN_DELTA_S = 30.0  # and at least this many seconds slower
 
 # Directory that receives one JSON file per performance check (see ``write_perf_record``).
 PERF_RECORD_DIR_ENV = "RECOVAR_PERF_RECORD_DIR"
@@ -303,7 +310,10 @@ def check_perf_regression(current: dict, baseline_path: str, test_name: str = ""
         print(f"\n  *** {msg}")
         warnings.warn(msg, stacklevel=2)
     else:
-        print(f"  Perf OK (within {WALL_TIME_TOL * 100:.0f}% of baseline)")
+        print(
+            f"  Perf OK (wall time within {WALL_TIME_TOL * 100:.0f}% or {WALL_TIME_MIN_DELTA_S:.0f} s of baseline, "
+            f"memory within {GPU_MEMORY_TOL * 100:.0f}%)"
+        )
 
 
 def load_perf_records(record_dirs) -> list[dict]:

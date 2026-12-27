@@ -108,7 +108,8 @@ lower errors are better.
 
 Compare pipeline/compute_state wall time and GPU memory against
 `tests/baselines/.../perf_baseline_*.json`. Lower time is better,
-lower memory is better. Flag regressions > 10%.
+lower memory is better. Flag wall time more than 15% and 30 s above the baseline, and
+memory more than 10% above it (the limits of `tests/helpers/perf_regression.py`).
 
 ```
 ### Performance Comparison (current vs baseline, H100)
@@ -121,7 +122,7 @@ lower memory is better. Flag regressions > 10%.
 | spa_peak_gpu_gb | 40.4 | 40.4 | 0.0% | OK |
 ```
 
-Use ↑ for increases, ↓ for decreases. Mark regressions > 10% as **REGRESSED**.
+Use ↑ for increases, ↓ for decreases. Mark regressions beyond those limits as **REGRESSED**.
 
 ## End of Task
 
