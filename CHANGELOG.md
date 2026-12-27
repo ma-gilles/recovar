@@ -41,6 +41,7 @@
 
 ### Fixed
 - `outlier_detection`: the anomaly detection no longer depends on the signs of the components. The isolation forest scored a mirrored embedding with a different forest, so two runs of the same pipeline could flag sets of particles that differ by a quarter. Coordinates are now oriented before the detectors are fitted, and the forest has 1000 trees in place of 100.
+- `junk_particle_detection`: the adaptive threshold is the middle of the step between the low and the high cluster scores. It was the score at the sharpest bend, which rounding put on either side of the step, so the highest-scoring junk cluster was kept in some runs and removed in others.
 - CUDA coordinate swap in `_rot_to_compact` (commit ba75416)
 - Half-image catastrophic cancellation in `compute_projected_covariance`
 
