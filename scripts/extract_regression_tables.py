@@ -2,15 +2,34 @@
 """Extract quality and performance regression tables from long-test results.
 
 Usage:
-    python scripts/extract_regression_tables.py <test_results_dir>
+    python scripts/extract_regression_tables.py [DIR ...]
 
 Compares current scores against tests/baselines/ and prints markdown tables
 suitable for pasting into a PR description.
+
+Each DIR is searched for the outputs of a long-test run: the ``all_scores.json``
+files of the metrics tests (under the pytest base directory) and the
+``perf__*.json`` records the performance checks write when
+``RECOVAR_PERF_RECORD_DIR`` is set. ``scripts/run_tests_parallel.sh`` puts the
+first under its runtime root and the second under its results directory, so
+pass both. With no DIR, ``<repo>/.tmp`` and ``<repo>/.test_results`` (the
+defaults of that script) are searched.
 """
+import argparse
 import json
-import sys
 import os
+import sys
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO_ROOT / "tests"))
+
+from helpers.perf_regression import (  # noqa: E402
+    _load_multi_hw,
+    group_perf_records,
+    load_perf_records,
+    metric_changes,
+)
 
 
 def _load_json(path):
@@ -118,7 +137,10 @@ def _select_baseline_record(base, current_gpu_name=None):
 
 
 def perf_table(baseline_perf_path, current_perf_path, label):
-    """Generate performance comparison table with actual timings."""
+    """Generate performance comparison table with actual timings.
+
+    ``current_perf_path`` is the path of a saved perf record, or the record itself.
+    """
     if not os.path.exists(baseline_perf_path):
         return f"### {label} Performance — baseline not found\n"
 
@@ -127,8 +149,11 @@ def perf_table(baseline_perf_path, current_perf_path, label):
     # Load current perf record (saved by the test)
     cur_data = {}
     cur_stages = {}
-    if current_perf_path and os.path.exists(current_perf_path):
+    if isinstance(current_perf_path, dict):
+        cur_data = current_perf_path
+    elif current_perf_path and os.path.exists(current_perf_path):
         cur_data = _load_json(current_perf_path)
+    if cur_data:
         # The record may be nested under a GPU key or flat
         if "stages" in cur_data:
             cur_stages = cur_data["stages"]
@@ -146,14 +171,19 @@ def perf_table(baseline_perf_path, current_perf_path, label):
     lines.append("| Stage | Metric | Baseline | Current | Change | Status |")
     lines.append("|-------|--------|----------|---------|--------|--------|")
 
-    for stage_name in ["dataset_generation", "pipeline", "compute_state", "metrics"]:
-        b_stage = base_stages.get(stage_name, {})
+    for stage_name, b_stage in base_stages.items():
+        if not isinstance(b_stage, dict):
+            continue
         c_stage = cur_stages.get(stage_name, {})
+        if not isinstance(c_stage, dict):
+            c_stage = {}
+        # The same rule as the warning of the test itself (tests/helpers/perf_regression.py).
+        flagged = {c["metric"]: c["regressed"] for c in metric_changes(c_stage, b_stage)}
 
-        for metric, base_key, unit, lower_better in [
-            ("wall_time", "wall_seconds", "s", True),
-            ("GPU_memory", "peak_gpu_memory_gb", "GB", True),
-            ("CPU_memory", "peak_cpu_memory_gb", "GB", True),
+        for metric, base_key, unit, lower_better, rule_name in [
+            ("wall_time", "wall_seconds", "s", True, "wall_time"),
+            ("GPU_memory", "peak_gpu_memory_gb", "GB", True, "GPU memory"),
+            ("CPU_memory", "peak_cpu_memory_gb", "GB", True, "CPU memory"),
         ]:
             base_val = b_stage.get(base_key)
             cur_val = c_stage.get(base_key)
@@ -169,12 +199,7 @@ def perf_table(baseline_perf_path, current_perf_path, label):
                     change_str = f"{pct:+.1f}% ({direction})"
                 else:
                     change_str = f"{pct:+.1f}%"
-                meaningful_baseline = (
-                    (metric == "GPU_memory" and base_val > 0.1)
-                    or (metric == "CPU_memory" and base_val > 0.5)
-                    or metric == "wall_time"
-                )
-                status = "**REGRESSED**" if pct > 10 and lower_better and meaningful_baseline else "OK"
+                status = "**REGRESSED**" if flagged.get(rule_name) else "OK"
                 lines.append(f"| {stage_name} | {metric} | {base_val:.1f}{unit} | {cur_val:.1f}{unit} | {change_str} | {status} |")
             else:
                 lines.append(f"| {stage_name} | {metric} | {base_val:.1f}{unit} | — | — | — |")
@@ -182,53 +207,116 @@ def perf_table(baseline_perf_path, current_perf_path, label):
     return "\n".join(lines)
 
 
-def main():
-    repo_root = Path(__file__).parent.parent
-    baselines = repo_root / "tests" / "baselines"
+_METRICS_TEST_LABELS = {
+    "run_test_all_metrics/long_generated/perf_baseline_spa.json": "SPA",
+    "run_test_all_metrics/long_generated/perf_baseline_cryo_et.json": "Cryo-ET",
+}
 
-    # Find the most recent test tmp dirs
-    tmp_base = repo_root / ".tmp"
+
+def _latest_stages(records):
+    """One record from the records of one baseline and GPU: each stage from the latest run holding it."""
+    merged = {}
+    for record in records:
+        merged.update({k: v for k, v in record.get("stages", {}).items() if isinstance(v, dict)})
+    return {**records[-1], "stages": merged}
+
+
+def other_perf_table(current_by_baseline, baselines_root, gpu_name):
+    """One row per stage for the performance checks that have no table of their own."""
+    lines = [f"### Other long tests: performance ({gpu_name})"]
+    lines.append("| Test | Stage | Wall time | GPU memory | CPU memory | Status |")
+    lines.append("|------|-------|-----------|------------|------------|--------|")
+    for baseline_rel, current in sorted(current_by_baseline.items()):
+        base_stages = _load_multi_hw(str(Path(baselines_root) / baseline_rel)).get(gpu_name, {}).get("stages", {})
+        test = baseline_rel.removesuffix(".json").replace("perf_baseline_", "").replace("/perf_baseline", "")
+        for stage_name, c_stage in current["stages"].items():
+            b_stage = base_stages.get(stage_name)
+            if not isinstance(b_stage, dict):
+                cells = [f"{c_stage.get(k, 0):.1f}{u}" for k, u in _STAGE_CELLS]
+                lines.append(f"| {test} | {stage_name} | {' | '.join(cells)} | no baseline |")
+                continue
+            changes = {c["unit"] + c["metric"]: c for c in metric_changes(c_stage, b_stage)}
+            cells = []
+            regressed = False
+            for c in changes.values():
+                cell = f"{c['baseline']:.1f} → {c['current']:.1f}{c['unit']}"
+                if c["change"] is not None and abs(c["change"]) >= 0.0005:
+                    cell += f" ({c['change'] * 100:+.1f}%)"
+                cells.append(cell)
+                regressed = regressed or c["regressed"]
+            status = "**REGRESSED**" if regressed else "OK"
+            lines.append(f"| {test} | {stage_name} | {' | '.join(cells)} | {status} |")
+    return "\n".join(lines)
+
+
+_STAGE_CELLS = [("wall_seconds", "s"), ("peak_gpu_memory_gb", "GB"), ("peak_cpu_memory_gb", "GB")]
+
+
+def _find(search_dirs, patterns):
+    """Files under the search directories matching a pattern, oldest first.
+
+    The shallow patterns come first: a recursive search of a pytest base directory is slow.
+    """
+    found = []
+    for base in search_dirs:
+        for pattern in patterns:
+            matches = list(Path(base).glob(pattern))
+            if matches:
+                found.extend(matches)
+                break
+    return sorted(found, key=lambda p: p.stat().st_mtime)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("dirs", nargs="*", type=Path, help="directories holding the outputs of a long-test run")
+    args = parser.parse_args(argv)
+
+    repo_root = _REPO_ROOT
+    baselines = repo_root / "tests" / "baselines"
+    search_dirs = args.dirs or [repo_root / ".tmp", repo_root / ".test_results"]
 
     # Quality tables from all_scores.json
-    # SPA
-    spa_scores = list(tmp_base.glob("**/test_run_test_all_metrics_regr*/current/test_dataset/metrics_plot/all_scores.json"))
+    spa_tail = "test_run_test_all_metrics_regr*/current/test_dataset/metrics_plot/all_scores.json"
+    et_tail = "test_run_test_all_metrics_cryo*/current_cryo_et/test_dataset/metrics_plot/all_scores.json"
+    spa_scores = _find(search_dirs, [f"*/pytest/{spa_tail}", f"**/{spa_tail}"])
+    et_scores = _find(search_dirs, [f"*/pytest/{et_tail}", f"**/{et_tail}"])
     spa_baseline = baselines / "run_test_all_metrics" / "long_generated" / "all_scores.json"
-
-    # ET
-    et_scores = list(tmp_base.glob("**/test_run_test_all_metrics_cryo*/current_cryo_et/test_dataset/metrics_plot/all_scores.json"))
     et_baseline = baselines / "run_test_all_metrics" / "long_generated" / "all_scores_cryo_et.json"
 
     print("## Regression Tables\n")
 
     if spa_scores:
-        latest = sorted(spa_scores, key=lambda p: p.stat().st_mtime)[-1]
-        print(quality_table(str(latest), str(spa_baseline), "SPA"))
+        print(quality_table(str(spa_scores[-1]), str(spa_baseline), "SPA"))
         print()
 
     if et_scores:
-        latest = sorted(et_scores, key=lambda p: p.stat().st_mtime)[-1]
-        print(quality_table(str(latest), str(et_baseline), "Cryo-ET"))
+        print(quality_table(str(et_scores[-1]), str(et_baseline), "Cryo-ET"))
         print()
 
-    # Perf tables — read saved current_perf_record_*.json from test output
-    spa_perf_base = baselines / "run_test_all_metrics" / "long_generated" / "perf_baseline_spa.json"
-    et_perf_base = baselines / "run_test_all_metrics" / "long_generated" / "perf_baseline_cryo_et.json"
+    # Perf tables from the records of the performance checks, one current record per baseline and GPU.
+    grouped = group_perf_records(load_perf_records(search_dirs))
+    gpu_names = sorted({gpu for by_gpu in grouped.values() for gpu in by_gpu})
+    if not gpu_names:
+        # Runs made before the records existed: the metrics tests saved their own record.
+        for label, rel, name in [("SPA", "perf_baseline_spa.json", "current_perf_record_spa.json"),
+                                 ("Cryo-ET", "perf_baseline_cryo_et.json", "current_perf_record_cryo_et.json")]:
+            saved = _find(search_dirs, [f"*/pytest/*/*/{name}", f"**/{name}"])
+            base_path = baselines / "run_test_all_metrics" / "long_generated" / rel
+            print(perf_table(str(base_path), str(saved[-1]) if saved else None, label))
+            print()
+        return
 
-    spa_perf_cur = sorted(
-        tmp_base.glob("**/current_perf_record_spa.json"),
-        key=lambda p: p.stat().st_mtime,
-    )
-    et_perf_cur = sorted(
-        tmp_base.glob("**/current_perf_record_cryo_et.json"),
-        key=lambda p: p.stat().st_mtime,
-    )
-
-    spa_perf = str(spa_perf_cur[-1]) if spa_perf_cur else None
-    et_perf = str(et_perf_cur[-1]) if et_perf_cur else None
-
-    print(perf_table(str(spa_perf_base), spa_perf, "SPA"))
-    print()
-    print(perf_table(str(et_perf_base), et_perf, "Cryo-ET"))
+    for gpu_name in gpu_names:
+        suffix = f" ({gpu_name})" if len(gpu_names) > 1 else ""
+        current = {rel: _latest_stages(by_gpu[gpu_name]) for rel, by_gpu in grouped.items() if gpu_name in by_gpu}
+        for rel, label in _METRICS_TEST_LABELS.items():
+            if rel in current:
+                print(perf_table(str(baselines / rel), current.pop(rel), label + suffix))
+                print()
+        if current:
+            print(other_perf_table(current, baselines, gpu_name))
+            print()
 
 
 if __name__ == "__main__":

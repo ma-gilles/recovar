@@ -120,3 +120,44 @@ def test_perf_table_does_not_flag_tiny_gpu_memory_baseline(tmp_path):
     table = extract_regression_tables.perf_table(str(baseline_path), str(current_path), "SPA")
 
     assert "| metrics | GPU_memory | 0.1GB | 0.1GB | +75.0% (worse) | OK |" in table
+
+
+def _perf_stage(wall, gpu=40.0, cpu=30.0):
+    return {"wall_seconds": wall, "peak_gpu_memory_gb": gpu, "peak_cpu_memory_gb": cpu}
+
+
+def test_perf_table_lists_every_baseline_stage_and_accepts_a_record(tmp_path):
+    baseline_path = tmp_path / "baseline.json"
+    _write_json(
+        baseline_path, {"GPU A": {"stages": {"make_dataset": _perf_stage(30.0), "pipeline": _perf_stage(100.0)}}}
+    )
+    current = {
+        "hardware": {"gpu_name": "GPU A"},
+        "stages": {"make_dataset": _perf_stage(31.0), "pipeline": _perf_stage(150.0)},
+    }
+
+    table = extract_regression_tables.perf_table(str(baseline_path), current, "ET")
+
+    assert "| make_dataset | wall_time | 30.0s | 31.0s | +3.3% (worse) | OK |" in table
+    assert "| pipeline | wall_time | 100.0s | 150.0s | +50.0% (worse) | **REGRESSED** |" in table
+
+
+def test_main_tabulates_the_records_of_the_given_directories(tmp_path, capsys, monkeypatch):
+    baselines = extract_regression_tables._REPO_ROOT / "tests" / "baselines"
+    rel = "pipeline_with_indices/perf_baseline_spa.json"
+    gpu_name, entry = next(iter(json.loads((baselines / rel).read_text()).items()))
+    stage_name, stage = next(iter(entry["stages"].items()))
+    slower = {**stage, "wall_seconds": stage["wall_seconds"] * 2 + 100}
+    record = {"hardware": {"gpu_name": gpu_name}, "stages": {stage_name: slower, "new_stage": _perf_stage(1.0)}}
+    record_dir = tmp_path / "results" / "perf_records"
+    record_dir.mkdir(parents=True)
+    _write_json(record_dir / "perf__x__1.json", {"baseline": rel, "test_name": "x", "record": record})
+
+    extract_regression_tables.main([str(tmp_path / "results"), str(tmp_path / "missing")])
+
+    out = capsys.readouterr().out
+    assert f"### Other long tests: performance ({gpu_name})" in out
+    (row,) = [line for line in out.splitlines() if f"| {stage_name} |" in line]
+    assert row.startswith("| pipeline_with_indices/spa |")
+    assert row.endswith("| **REGRESSED** |")
+    assert "| new_stage | 1.0s | 40.0GB | 30.0GB | no baseline |" in out

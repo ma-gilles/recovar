@@ -17,15 +17,27 @@ def _logger():
     return SimpleNamespace(info=lambda *_: None, warning=lambda *_: None)
 
 
-def _install_main_runtime_stubs(monkeypatch, tmp_path, *, mean_fsc=0.5, variance_fsc=0.4):
-    class _ArgsParser:
-        def parse_args(self, _cmd):
-            return SimpleNamespace()
+def test_run_recovar_command_runs_the_command_in_its_own_tracked_process(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rtam.perf_tracking, "run_tracked_subprocess", lambda cmd, **kwargs: calls.append((cmd, kwargs)))
 
-    monkeypatch.setattr(rtam.pipeline, "add_args", lambda _p: _ArgsParser())
-    monkeypatch.setattr(rtam.pipeline, "standard_recovar_pipeline", lambda _args: None)
-    monkeypatch.setattr(rtam.compute_state, "add_args", lambda _p: _ArgsParser())
-    monkeypatch.setattr(rtam.compute_state, "compute_state", lambda _args: None)
+    rtam._run_recovar_command("compute_state", ["/data/pipeline_output", "-o", "/data/state"])
+
+    ((cmd, kwargs),) = calls
+    assert cmd == [
+        rtam.sys.executable,
+        "-m",
+        "recovar.command_line",
+        "compute_state",
+        "/data/pipeline_output",
+        "-o",
+        "/data/state",
+    ]
+    assert kwargs == {"check": True}
+
+
+def _install_main_runtime_stubs(monkeypatch, tmp_path, *, mean_fsc=0.5, variance_fsc=0.4):
+    monkeypatch.setattr(rtam, "_run_recovar_command", lambda _command, _cli_args: None)
 
     monkeypatch.setattr(
         rtam,

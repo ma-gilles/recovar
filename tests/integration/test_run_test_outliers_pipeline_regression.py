@@ -546,18 +546,20 @@ def test_outliers_pipeline_regression_against_baseline(tmp_path):
     _check_partition_consistency(pipeline_out, n_total=n_total, k_rounds=k_rounds)
 
     metrics = _compute_outlier_metrics(pipeline_out, sim_info_path, k_rounds=k_rounds)
-    _compare_against_baseline(
-        current=metrics,
-        baseline_path=baseline_json,
-        tol_frac=tol_frac,
-    )
 
-    # Perf regression check (warn only)
+    # Perf regression check (warn only), before the quality comparison so that a run that fails
+    # that comparison still leaves its performance record.
     perf_record = build_perf_record(perf_stages)
     perf_baseline_path = str(
         _REPO_ROOT / "tests" / "baselines" / "run_test_outliers_pipeline" / "long_generated" / "perf_baseline_spa.json"
     )
     check_perf_regression(perf_record, perf_baseline_path, "SPA outlier pipeline")
+
+    _compare_against_baseline(
+        current=metrics,
+        baseline_path=baseline_json,
+        tol_frac=tol_frac,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -707,13 +709,8 @@ def test_outliers_pipeline_cryo_et_regression_against_baseline(tmp_path):
     particle_metrics = _compute_particle_outlier_metrics(pipeline_out, sim_info, k_rounds=k_rounds)
     all_metrics = {**image_metrics, **particle_metrics}
 
-    _compare_against_baseline(
-        current=all_metrics,
-        baseline_path=baseline_json,
-        tol_frac=tol_frac,
-    )
-
-    # Perf regression check (warn only)
+    # Perf regression check (warn only), before the quality comparison so that a run that fails
+    # that comparison still leaves its performance record.
     perf_record = build_perf_record(perf_stages)
     perf_baseline_path = str(
         _REPO_ROOT
@@ -724,6 +721,12 @@ def test_outliers_pipeline_cryo_et_regression_against_baseline(tmp_path):
         / "perf_baseline_cryo_et.json"
     )
     check_perf_regression(perf_record, perf_baseline_path, "ET outlier pipeline")
+
+    _compare_against_baseline(
+        current=all_metrics,
+        baseline_path=baseline_json,
+        tol_frac=tol_frac,
+    )
 
 
 def _compute_particle_outlier_metrics(
