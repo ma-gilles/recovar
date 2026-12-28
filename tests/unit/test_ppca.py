@@ -2357,9 +2357,11 @@ def test_posteriors_from_statistics_is_the_posterior_of_the_particle_with_one_sh
         second_z_c.append(posterior_covariance + np.outer(mean, mean))
     weights = np.exp(np.array(log_post) - np.max(log_post))
     weights /= np.trapezoid(weights, grid) if hasattr(np, "trapezoid") else np.trapz(weights, grid)
-    integrate = lambda values: (np.trapezoid if hasattr(np, "trapezoid") else np.trapz)(
-        weights.reshape(-1, *([1] * (np.ndim(values) - 1))) * values, grid, axis=0
-    )
+
+    def integrate(values):
+        trapezoid = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+        return trapezoid(weights.reshape(-1, *([1] * (np.ndim(values) - 1))) * values, grid, axis=0)
+
     expected_c = integrate(grid)
     expected_z = integrate(np.array(mean_z_c))
     expected_zz = integrate(np.array(second_z_c))
@@ -2379,7 +2381,8 @@ def test_posteriors_from_statistics_is_the_posterior_of_the_particle_with_one_sh
     c = result.mean_c[0]
     np.testing.assert_allclose(result.likelihood_precision[0], c**2 * stats["H"][0], rtol=1e-12)
     np.testing.assert_allclose(
-        result.likelihood_mean[0], np.linalg.solve(c**2 * stats["H"][0], c * stats["g"][0] - c**2 * stats["h"][0]),
+        result.likelihood_mean[0],
+        np.linalg.solve(c**2 * stats["H"][0], c * stats["g"][0] - c**2 * stats["h"][0]),
         rtol=1e-6,
     )
 
