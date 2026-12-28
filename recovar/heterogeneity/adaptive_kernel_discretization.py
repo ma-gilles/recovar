@@ -235,7 +235,13 @@ def _heterogeneity_kernel_batch_from_fft_explicit(
 
     # Pre-compute CTF once (reused for both image and weight backprojections)
     ctf = config.compute_ctf_half(ctf_params)
-    if not config.premultiplied_ctf:
+    if config.premultiplied_ctf:
+        # A stored image is C (c C slice + noise), with C the CTF at unit contrast and c the per-image
+        # contrast that ``set_contrasts`` keeps in the CTF parameters. Its noise variance is C^2 sigma^2, so
+        # the least-squares numerator is sum_i c_i y_i / sigma^2: the CTF is already applied, the contrast is
+        # not. The denominator below, sum_i (c_i C_i)^2 / sigma^2, is the same for both storages.
+        half_images = half_images * ctf_params[:, core.CTFParamIndex.CONTRAST, None]
+    else:
         half_images = half_images * ctf
 
     # TODO: remove max_r=None once the default max_r clipping is resolved globally.
