@@ -675,4 +675,3 @@ def test_keep_input_mask_is_resampled_to_the_working_grid(tmp_path):
     centre = working // 2
     assert volume_mask[centre, centre, centre] > 0.99
     assert volume_mask[0, 0, 0] < 0.01
-

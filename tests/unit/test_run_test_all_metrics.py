@@ -1,10 +1,9 @@
-from types import SimpleNamespace
-from pathlib import Path
 import json
+from types import SimpleNamespace
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
-import jax.numpy as jnp
 
 pytest.importorskip("jax")
 

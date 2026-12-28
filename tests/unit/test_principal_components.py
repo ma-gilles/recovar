@@ -3,6 +3,8 @@ import pytest
 
 pytest.importorskip("jax")
 
+import jax
+import jax.numpy as jnp
 from helpers.tiny_synthetic import make_tiny_cryo_dataset_with_images, make_tiny_simulation
 
 import recovar.core as core
@@ -616,9 +618,6 @@ def test_pca_by_projected_covariance_cubic_mean_tiny_dataset_runs():
 # GPU tests – verify CPU/GPU numerical equivalence
 # ---------------------------------------------------------------------------
 
-import jax
-import jax.numpy as jnp
-
 
 @pytest.mark.gpu
 def test_flip_vec_gpu(gpu_device):
@@ -687,7 +686,9 @@ def test_corrected_contrast_takes_the_components_orthogonal_to_the_mean(monkeypa
     """--correct-contrast removes the mean direction from the first-pass components whether the contrast is one
     per image or one per tilt-series particle ("contrast_qr_shared"); without it nothing is removed."""
     cryos = type(
-        "Cryo", (), {"volume_shape": (2, 2, 2), "grid_size": 2, "volume_size": 8, "dtype": np.complex64, "image_size": 4}
+        "Cryo",
+        (),
+        {"volume_shape": (2, 2, 2), "grid_size": 2, "volume_size": 8, "dtype": np.complex64, "image_size": 4},
     )()
     options = AlgorithmOptions(
         volume_mask_option="none", zs_dim_to_test=[4], contrast=contrast, ignore_zero_frequency=False,
@@ -701,9 +702,15 @@ def test_corrected_contrast_takes_the_components_orthogonal_to_the_mean(monkeypa
     monkeypatch.setattr(
         pc.covariance_estimation,
         "compute_regularized_covariance_columns_in_batch",
-        lambda *args, **kwargs: ({"est_mask": np.ones((8, 2), dtype=np.complex64)}, np.array([0, 1]), np.array([0.1, 0.2])),
+        lambda *args, **kwargs: (
+            {"est_mask": np.ones((8, 2), dtype=np.complex64)},
+            np.array([0, 1]),
+            np.array([0.1, 0.2]),
+        ),
     )
-    monkeypatch.setattr(pc, "get_cov_svds", lambda *a, **k: (np.ones((8, 2), np.float32), np.array([2.0, 1.0], np.float32)))
+    monkeypatch.setattr(
+        pc, "get_cov_svds", lambda *a, **k: (np.ones((8, 2), np.float32), np.array([2.0, 1.0], np.float32))
+    )
     monkeypatch.setattr(
         pc, "pca_by_projected_covariance",
         lambda *a, **k: (np.ones((8, 2), dtype=np.complex64), np.array([2.0, 1.0], dtype=np.float32)),

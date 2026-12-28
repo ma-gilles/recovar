@@ -15,6 +15,7 @@ first under its runtime root and the second under its results directory, so
 pass both. With no DIR, ``<repo>/.tmp`` and ``<repo>/.test_results`` (the
 defaults of that script) are searched.
 """
+
 import argparse
 import json
 import os
@@ -60,12 +61,22 @@ def quality_table(current_scores_path, baseline_scores_path, label):
     base = _load_json(baseline_scores_path)
 
     # Metrics where higher is better
-    higher_better = {"svd_relative_variance", "noise_correlation", "mean_fsc",
-                     "variance_fsc", "variance_fourier_fsc", "variance_spatial_fsc"}
+    higher_better = {
+        "svd_relative_variance",
+        "noise_correlation",
+        "mean_fsc",
+        "variance_fsc",
+        "variance_fourier_fsc",
+        "variance_spatial_fsc",
+    }
     # Metrics where lower is better
-    lower_better = {"contrast_abs_error", "embedding_squared_error",
-                    "noise_max_relative_error", "noise_mean_relative_error",
-                    "noise_median_relative_error"}
+    lower_better = {
+        "contrast_abs_error",
+        "embedding_squared_error",
+        "noise_max_relative_error",
+        "noise_mean_relative_error",
+        "noise_median_relative_error",
+    }
 
     lines = [f"### {label} Quality"]
     lines.append("| Metric | Baseline | Current | Change | Status |")
@@ -200,7 +211,9 @@ def perf_table(baseline_perf_path, current_perf_path, label):
                 else:
                     change_str = f"{pct:+.1f}%"
                 status = "**REGRESSED**" if flagged.get(rule_name) else "OK"
-                lines.append(f"| {stage_name} | {metric} | {base_val:.1f}{unit} | {cur_val:.1f}{unit} | {change_str} | {status} |")
+                lines.append(
+                    f"| {stage_name} | {metric} | {base_val:.1f}{unit} | {cur_val:.1f}{unit} | {change_str} | {status} |"
+                )
             else:
                 lines.append(f"| {stage_name} | {metric} | {base_val:.1f}{unit} | — | — | — |")
 
@@ -299,8 +312,10 @@ def main(argv=None):
     gpu_names = sorted({gpu for by_gpu in grouped.values() for gpu in by_gpu})
     if not gpu_names:
         # Runs made before the records existed: the metrics tests saved their own record.
-        for label, rel, name in [("SPA", "perf_baseline_spa.json", "current_perf_record_spa.json"),
-                                 ("Cryo-ET", "perf_baseline_cryo_et.json", "current_perf_record_cryo_et.json")]:
+        for label, rel, name in [
+            ("SPA", "perf_baseline_spa.json", "current_perf_record_spa.json"),
+            ("Cryo-ET", "perf_baseline_cryo_et.json", "current_perf_record_cryo_et.json"),
+        ]:
             saved = _find(search_dirs, [f"*/pytest/*/*/{name}", f"**/{name}"])
             base_path = baselines / "run_test_all_metrics" / "long_generated" / rel
             print(perf_table(str(base_path), str(saved[-1]) if saved else None, label))

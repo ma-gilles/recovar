@@ -5,9 +5,9 @@ import time
 from dataclasses import dataclass
 
 import numpy as np
-from recovar.utils.nvtx_shim import nvtx
 
 from recovar.reconstruction import regularization
+from recovar.utils.nvtx_shim import nvtx
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ class MeanEstimate:
     corrected1reg: np.ndarray
     lhs: np.ndarray
     prior: np.ndarray
-    cubic_coeffs: np.ndarray = None  # precomputed spline coefficients for combined
+    cubic_coeffs: np.ndarray | None = None  # precomputed spline coefficients for combined
 
     def negate(self):
         """Flip sign of all mean volumes (for uninverting data)."""

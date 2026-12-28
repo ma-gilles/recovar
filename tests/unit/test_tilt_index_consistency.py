@@ -320,7 +320,12 @@ def test_halfset_split_with_ntilts_ranks_warp_tilts_per_particle(tmp_path):
     starfile.write_star(str(warp_star), data=df)
 
     args = argparse.Namespace(
-        particles=str(warp_star), tilt_series=True, tilt_series_ctf="warp", datadir=str(tmp_path), ntilts=1, halfsets=None
+        particles=str(warp_star),
+        tilt_series=True,
+        tilt_series_ctf="warp",
+        datadir=str(tmp_path),
+        ntilts=1,
+        halfsets=None,
     )
     kept = np.sort(np.concatenate(halfsets.resolve_halfset_indices(args)))
     # One image per particle: the one with the highest B-factor (gB row 0, gA row 1, gC row 2).

@@ -1,5 +1,4 @@
 import pytest
-
 from helpers import perf_regression
 
 pytestmark = pytest.mark.unit

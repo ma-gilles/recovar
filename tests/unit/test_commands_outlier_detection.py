@@ -10,7 +10,6 @@ pytest.importorskip("jax")
 from recovar.commands import outlier_detection as outlier_cmd
 from recovar.data_io._index_utils import TiltSeriesOriginalIndexMap
 
-
 pytestmark = pytest.mark.unit
 
 

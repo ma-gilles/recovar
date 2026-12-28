@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping
+from typing import Any
 
 PERF_REPORT_DIR_ENV = "RECOVAR_PERF_REPORT_DIR"
 _SAMPLE_INTERVAL_S = 0.1
@@ -293,7 +294,7 @@ def _forward_exit_reports(reports: list[dict], report_dir: str) -> None:
 
 
 def read_exit_reports(report_dir: str) -> list[dict]:
-    reports = []
+    reports: list[dict] = []
     try:
         names = sorted(os.listdir(report_dir))
     except OSError:
@@ -411,9 +412,10 @@ def run_tracked_subprocess(*popenargs, poll_interval_s: float = 1.0, **kwargs):
         _note_tree_peak(cpu=tree_cpu_peak, gpu=tree_gpu_peak)
         _record_child_peaks(gpu=tree_gpu_peak, cpu=tree_cpu_peak, gpu_reserved=reserved["bytes"])
 
-    result.gpu_peak_bytes = gpu_peak
-    result.cpu_peak_bytes = cpu_peak
-    result.tree_gpu_peak_bytes = tree_gpu_peak
-    result.tree_cpu_peak_bytes = tree_cpu_peak
-    result.gpu_reserved_peak_bytes = reserved["bytes"]
+    peaks: Any = result  # CompletedProcess declares none of these attributes
+    peaks.gpu_peak_bytes = gpu_peak
+    peaks.cpu_peak_bytes = cpu_peak
+    peaks.tree_gpu_peak_bytes = tree_gpu_peak
+    peaks.tree_cpu_peak_bytes = tree_cpu_peak
+    peaks.gpu_reserved_peak_bytes = reserved["bytes"]
     return result

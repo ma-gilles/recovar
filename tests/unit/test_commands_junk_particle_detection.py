@@ -1,4 +1,3 @@
-import os
 import pickle
 
 import numpy as np
@@ -7,7 +6,6 @@ import pytest
 pytest.importorskip("jax")
 
 from recovar.commands import junk_particle_detection as junk_cmd
-
 
 pytestmark = pytest.mark.unit
 
@@ -176,14 +174,8 @@ def test_detect_junk_clusters_adaptive_threshold_uses_fsc_primary_signal(monkeyp
 
     combined_fsc = [0.10, 0.50, 0.51, 0.52, 0.53]
     combined_auc = [0.10, 0.11, 0.12, 0.13, 0.90]
-    fsc_scores = {
-        idx: {"halfmap_fsc": score, "vs_mean_fsc": score}
-        for idx, score in enumerate(combined_fsc)
-    }
-    fsc_auc_scores = {
-        idx: {"halfmap_auc": score, "vs_mean_auc": score}
-        for idx, score in enumerate(combined_auc)
-    }
+    fsc_scores = {idx: {"halfmap_fsc": score, "vs_mean_fsc": score} for idx, score in enumerate(combined_fsc)}
+    fsc_auc_scores = {idx: {"halfmap_auc": score, "vs_mean_auc": score} for idx, score in enumerate(combined_auc)}
 
     junk_clusters, junk_info = junk_cmd.detect_junk_clusters(
         fsc_scores=fsc_scores,
