@@ -2816,19 +2816,24 @@ def test_premultiplied_images_get_the_squared_ctf_and_the_noise_times_the_square
     assert ppca_impl._image_noise_variance(stored, indices, params) is noise
 
 
-@pytest.mark.parametrize("floor, rtol", [(1e-10, 2e-4), (None, 3e-3)])
-def test_e_step_of_premultiplied_images_is_that_of_the_images_before_the_multiplication(monkeypatch, floor, rtol):
-    """``C y`` with the CTF ``C^2`` and the noise ``C^2 sigma^2`` has the statistics of ``y`` with ``C`` and
-    ``sigma^2``, exactly without the noise floor and to its size (1e-4 of the noise) with it."""
+@pytest.mark.parametrize("floor", [1e-10, None])
+def test_e_step_of_premultiplied_images_is_that_of_the_images_before_the_multiplication(monkeypatch, floor):
+    """``C y`` with the CTF ``C^2`` and the noise ``(C^2 + floor) sigma^2`` has the statistics of ``y`` with ``C``
+    and the noise ``(1 + floor / C^2) sigma^2``: the images before the multiplication, with more noise where the
+    CTF is small (none without the floor). The floor moves the statistics by up to 0.4% in this example, so the
+    comparison with ``sigma^2`` itself would test the example and not the code."""
     from recovar.ppca import ppca as ppca_impl
 
+    rtol = 2e-4
     if floor is not None:
         monkeypatch.setattr(ppca_impl, "PREMULTIPLIED_NOISE_FLOOR", floor)
     d = _make_em_step_test_data(np.random.default_rng(19), grid_size=8, n_images=5, basis_size=2)
-    recorded = _per_image_statistics(d)
-    outputs = _run_e_step_no_stats(d, contrast_mode="marginalize", contrast_scales="mean", contrast_variance=0.09)
+    multiplied, stored, ctf_half = _premultiplied(d)
+    more_noise = 1 + ppca_impl.PREMULTIPLIED_NOISE_FLOOR / ctf_half.astype(np.float64) ** 2
+    before = {**d, "noise_variance_half": (np.asarray(d["noise_variance_half"]) * more_noise).astype(np.float32)}
+    recorded = _per_image_statistics(before)
+    outputs = _run_e_step_no_stats(before, contrast_mode="marginalize", contrast_scales="mean", contrast_variance=0.09)
 
-    multiplied, stored, _ = _premultiplied(d)
     indices = np.arange(d["n_images"])
     multiplied["noise_variance_half"] = np.asarray(ppca_impl._image_noise_variance(stored, indices, d["CTF_params"]))
     multiplied["ctf_evaluator"] = ppca_impl._image_ctf_evaluator(stored)
