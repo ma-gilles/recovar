@@ -6,8 +6,14 @@ Mirrors test_run_test_all_metrics_tiny_regression_baseline.py exactly:
   Run 2:  compare against that baseline → assert no regression
 
 Both runs use identical randomly-generated volumes and the same dataset seed,
-so the comparison is a deterministic self-consistency check: code changes
-that legitimately worsen detection accuracy will fail here.
+so the comparison is a self-consistency check: the pipeline's own run-to-run
+variation is the only source of difference.
+
+The pipeline runs with the default estimator (PPCA). Over eight runs on one
+data set its recall was 0.992-1.000 and its precision 0.774-0.789. The
+covariance estimator (``--no-use-ppca``) is not repeatable on 800 images at
+32^3: recall 0.517-0.583 and precision 0.516-0.565 over eight runs, which is
+why this test used to be marked as a known flake.
 
 Activation (same gate as the metrics tiny regression test):
   RUN_TINY_METRICS_INTEGRATION=1 pytest ... --run-integration --run-slow --run-gpu
@@ -141,7 +147,6 @@ def _run_and_score(
         "-m",
         "recovar.command_line",
         "pipeline_with_outliers",
-        "--no-use-ppca",  # the quality baselines are covariance runs of the published code
         particles,
         "--poses",
         str(dataset_dir / "poses.pkl"),
@@ -225,11 +230,6 @@ def _run_and_score(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="Known flaky: run-to-run GPU nondeterminism on 800 images at 32^3 moves outlier_recall by "
-    "0.13-0.17, past the 0.10 tolerance, in about a third of runs on unchanged code.",
-)
 def test_run_test_outliers_pipeline_tiny_regression_uses_saved_baseline(tmp_path):
     """
     End-to-end outlier regression gate (same pattern as the metrics test):
