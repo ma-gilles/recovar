@@ -1,10 +1,53 @@
 # Outlier Pipeline Baseline Origins
 
-## SPA baselines (from OLD ~/recovar)
+## Current baselines (2026-12-28)
+
+All five outlier and index quality baselines were rebuilt together:
+
+- `long_generated/all_scores.json`, `long_generated/all_scores_cryo_et.json`, `tiny_baseline.json`
+  (this folder);
+- `../pipeline_with_indices/spa_baseline.json`, `../pipeline_with_indices/cryo_et_baseline.json`.
+
+Each value is the per-metric median of six runs of commit `661485463`, rounded to 4 decimals: three
+runs on H100 (Slurm job 20874102) and three on A100 (job 20874105). A test runs once and is compared
+with these numbers; the six runs only place the stored number in the middle of the run-to-run spread.
+
+Why they were rebuilt:
+
+- The long outlier tests and the two tests of `test_pipeline_with_indices_long.py` now run the default
+  estimator (PPCA) instead of the covariance estimator. `tiny_baseline.json` is still a covariance run.
+- The detection changed: the anomaly detectors no longer depend on the sign of the components, the
+  junk threshold sits in the middle of the step between score groups, and PPCA re-estimates the mean
+  and the contrasts when each tilt image has its own contrast.
+
+Precision of rounds 1 / 2 (particle precision for tilt series), previous baseline -> median, with the
+range of the six runs:
+
+| Baseline | Previous | Median | Range of six runs |
+| --- | --- | --- | --- |
+| `long_generated/all_scores.json` | 0.716 / 0.317 | 0.942 / 0.727 | 0.941-0.944 / 0.715-0.743 |
+| `tiny_baseline.json` | 0.211 | 0.955 | 0.952-0.962 |
+| `pipeline_with_indices/spa_baseline.json` | 0.775 / 0.184 | 0.946 / 0.755 | 0.937-0.954 / 0.730-0.783 |
+| `pipeline_with_indices/cryo_et_baseline.json` | 0.703 / 0.478 | 0.810 / 0.520 | 0.762-0.821 / 0.500-0.593 |
+| `long_generated/all_scores_cryo_et.json` | 0.824 / 0.518 | 0.731 / 0.447 | 0.711-0.741 / 0.440-0.460 |
+
+Recall is 1.000 in every run except the image recall of the tilt-series long test (0.776 / 0.908,
+previous 0.789 / 0.904). The lowest of the six runs is at most 2.7% below the median for the outlier
+tests (limit 5%) and 6.0% for the index tests (limit 20%).
+
+The tilt-series long baseline is LOWER than the covariance baseline it replaces. With PPCA
+coordinates the isolation forest flags 20% of the particles (17% with covariance; 10% are outliers),
+the robust covariance detector is told to flag the mean of the other two detectors' fractions, and
+its surplus falls on the most outlying clean state: 50 to 58 clean particles of 1,286 are flagged in
+round 1 against 30 before. All 143 outlier particles are found by both estimators.
+
+The sections below describe earlier baselines and are kept as history.
+
+## SPA baselines (from OLD ~/recovar; replaced 2026-12-28)
 - `long_generated/all_scores.json` — generated from OLD ~/recovar code
 - `tiny_baseline.json` — generated from OLD ~/recovar code
 
-## ET baselines (from current branch)
+## ET baselines (from current branch; replaced 2026-12-28)
 - `long_generated/all_scores_cryo_et.json` — regenerated from branch
   `claude/clean-embedding-ordering_allpass` (2026-03-24). NOT from ~/recovar.
   Reason: embedding ordering change (sorted-original vs halfset-concatenated)
