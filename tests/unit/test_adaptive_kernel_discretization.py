@@ -17,12 +17,11 @@ pytest.importorskip("jax")
 
 import jax
 import jax.numpy as jnp
+from helpers.tiny_synthetic import make_tiny_cryo_dataset_with_images
 
 import recovar.heterogeneity.adaptive_kernel_discretization as akd
-
 from recovar.core.configs import ForwardModelConfig
 from recovar.reconstruction import relion_functions
-from helpers.tiny_synthetic import make_tiny_cryo_dataset_with_images
 
 pytestmark = pytest.mark.unit
 

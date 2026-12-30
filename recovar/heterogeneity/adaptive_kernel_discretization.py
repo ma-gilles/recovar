@@ -183,8 +183,8 @@ def _heterogeneity_kernel_batch_from_fft(
     rotation_matrices,
     translations,
     noise_variance,
-    Ft_y: jax.Array = None,
-    Ft_ctf: jax.Array = None,
+    Ft_y: jax.Array | None = None,
+    Ft_ctf: jax.Array | None = None,
     upsample_ctf: bool = True,
 ):
     """Backproject half-spectrum images into heterogeneity kernel accumulators.
@@ -220,8 +220,8 @@ def _heterogeneity_kernel_batch_from_fft_explicit(
     rotation_matrices,
     translations,
     noise_variance,
-    Ft_y: jax.Array = None,
-    Ft_ctf: jax.Array = None,
+    Ft_y: jax.Array | None = None,
+    Ft_ctf: jax.Array | None = None,
     upsample_ctf: bool = False,
 ):
     from recovar.core.geometry import translate_images
@@ -2237,7 +2237,7 @@ def get_degree_of_each_term(max_pol_degree):
         return np.array([0, 1, 1, 1])
     if max_pol_degree == 2:
         return np.array([0, 1, 1, 1, 2, 2, 2, 2, 2, 2])
-    assert NotImplementedError
+    raise NotImplementedError(f"max_pol_degree={max_pol_degree} is not supported")
 
 
 def test_multiple_disc2(experiment_dataset, noise_variance, discretization_params, prior_inverse_covariance):
