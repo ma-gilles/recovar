@@ -490,7 +490,14 @@ def write_starfile(
     output_filename,
     halfset_indices=None,
     tilt_groups=None,
+    micrograph_names=None,
 ):
+    """Write a RELION 3.1 particle STAR file with one optics group.
+
+    ``micrograph_names`` gives each image's ``rlnMicrographName``; by default every image is its own
+    micrograph, named by its 1-based index. RELION estimates one intensity scale per micrograph when
+    the file has no ``rlnGroupName`` (which ``tilt_groups`` writes).
+    """
 
     # Stored like this in CTF_params
     # dfu (float or Bx1 tensor): DefocusU (Angstrom)
@@ -527,7 +534,8 @@ def write_starfile(
     optic_df = pd.DataFrame.from_dict({0: values}, orient="index", columns=keys)
     n_images = CTF_params.shape[0]
     image_names = [f"{k + 1}@{particles_file}" for k in range(n_images)]
-    micrograph_names = [f"{k + 1}" for k in range(n_images)]
+    if micrograph_names is None:
+        micrograph_names = [f"{k + 1}" for k in range(n_images)]
     optics_group = np.ones(n_images).astype(int)
 
     # _rlnGroupName #20
