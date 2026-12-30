@@ -367,3 +367,47 @@ def test_generate_simulated_dataset_extra_particles_and_outliers(monkeypatch):
     # Non-outliers should be main(1) + extra(10) = 11, outliers replaced by 99.
     means = main_image_stack.mean(axis=(1, 2))
     np.testing.assert_array_equal(np.sort(np.unique(means)), np.array([11.0, 99.0], dtype=np.float32))
+
+
+def _simulate_tiny(out_dir, **kwargs):
+    """Simulate 7 particles of a Gaussian blob in ``out_dir``; returns the particle table and the simulation info."""
+    import starfile
+
+    from recovar import utils
+
+    out_dir.mkdir()
+    x = np.linspace(-1.0, 1.0, 16)
+    blob = np.exp(-(x[:, None, None] ** 2 + x[None, :, None] ** 2 + 2 * x[None, None, :] ** 2) / 0.1)
+    utils.write_mrc(str(out_dir / "vol0000.mrc"), blob.astype(np.float32), voxel_size=2.0)
+    np.random.seed(0)
+    _, info = simulator.generate_synthetic_dataset(
+        str(out_dir),
+        2.0,
+        str(out_dir / "vol"),
+        7,
+        grid_size=16,
+        dataset_params_option="uniform",
+        put_extra_particles=False,
+        percent_outliers=0.0,
+        **kwargs,
+    )
+    return starfile.read(out_dir / "particles.star")["particles"], info
+
+
+def test_particles_per_micrograph_groups_consecutive_particles_and_changes_nothing_else(tmp_path):
+    default, default_info = _simulate_tiny(tmp_path / "default")
+    grouped, grouped_info = _simulate_tiny(tmp_path / "grouped", particles_per_micrograph=3)
+    assert default["rlnMicrographName"].astype(str).tolist() == [str(k + 1) for k in range(7)]
+    assert grouped["rlnMicrographName"].tolist() == ["mic000001"] * 3 + ["mic000002"] * 3 + ["mic000003"]
+    assert default_info["particles_per_micrograph"] is None and grouped_info["particles_per_micrograph"] == 3
+    rest = [column for column in default.columns if column != "rlnMicrographName"]
+    assert list(grouped.columns) == list(default.columns)
+    assert grouped[rest].equals(default[rest])
+
+
+@pytest.mark.parametrize(
+    "kwargs, message", [({"particles_per_micrograph": 0}, "at least 1"), ({"n_tilts": 3}, "tilt series")]
+)
+def test_particles_per_micrograph_rejects_empty_micrographs_and_tilt_series(tmp_path, kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        _simulate_tiny(tmp_path / "rejected", **{"particles_per_micrograph": 2, **kwargs})

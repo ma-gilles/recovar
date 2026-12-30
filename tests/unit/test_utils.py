@@ -267,6 +267,24 @@ def test_write_starfile_minimal(tmp_path):
     assert out.exists()
 
 
+@pytest.mark.parametrize("names, expected", [(None, ["1", "2", "3"]), (["a", "a", "b"], ["a", "a", "b"])])
+def test_write_starfile_micrograph_names(tmp_path, names, expected):
+    import starfile
+
+    utils.write_starfile(
+        CTF_params=np.ones((3, 7)),
+        rotation_matrices=np.tile(np.eye(3), (3, 1, 1)),
+        translations=np.zeros((3, 2)),
+        voxel_size=1.5,
+        grid_size=64,
+        particles_file="particles.mrcs",
+        output_filename=str(tmp_path / "particles.star"),
+        micrograph_names=names,
+    )
+    particles = starfile.read(tmp_path / "particles.star")["particles"]
+    assert particles["rlnMicrographName"].astype(str).tolist() == expected
+
+
 def test_write_starfile_from_cryodrgn_format_roundtrips_translations_and_halfsets(tmp_path):
     import starfile
 
