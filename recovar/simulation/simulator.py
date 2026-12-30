@@ -382,6 +382,14 @@ def get_noise_model(option, grid_size):
         return np.ones(grid_size // 2 - 1)
 
 
+def _grouped_micrograph_names(n_images, particles_per_micrograph):
+    """Micrograph names that ``particles_per_micrograph`` consecutive images share: ``mic000001``, ...
+
+    The zero padding makes the names sort in image order, the order in which RELION draws its random halves.
+    """
+    return [f"mic{k // particles_per_micrograph + 1:06d}" for k in range(n_images)]
+
+
 def generate_synthetic_dataset(
     output_folder,
     voxel_size,
@@ -412,6 +420,7 @@ def generate_synthetic_dataset(
     nested_prefix="Extract/job193",
     percent_tilt_series_outliers=0.0,
     noise_rng_batch_size=None,
+    particles_per_micrograph=None,
 ):
     """
     noise_rng_batch_size : int, optional
@@ -419,8 +428,22 @@ def generate_synthetic_dataset(
         it matches the image processing batch size. Supplying a fixed value
         keeps generated noise independent of GPU-memory-driven processing
         batch changes (issue #148 fix).
+    particles_per_micrograph : int, optional
+        Number of consecutive particles that share an ``rlnMicrographName`` in
+        ``particles.star``; the last micrograph holds the remainder. RELION
+        estimates one intensity scale per micrograph and half set. By default
+        every particle is its own micrograph, so each scale is fitted to a
+        single particle. Only the names change: contrast is still drawn per
+        particle. Not available for tilt series, whose scale groups are the
+        particles (``rlnGroupName``).
     """
     from recovar.output import output
+
+    if particles_per_micrograph is not None:
+        if particles_per_micrograph < 1:
+            raise ValueError(f"particles_per_micrograph must be at least 1, got {particles_per_micrograph}")
+        if n_tilts > 0:
+            raise ValueError("particles_per_micrograph is not available for tilt series (n_tilts > 0)")
 
     output.mkdir_safe(output_folder)
     volumes = load_volumes_from_folder(volumes_path_root, grid_size, trailing_zero_format_in_vol_name, normalize=False)
@@ -508,6 +531,7 @@ def generate_synthetic_dataset(
         "grid_size": grid_size,
         "dataset_params_option": dataset_params_option,
         "outlier_file_input": outlier_file_input,
+        "particles_per_micrograph": particles_per_micrograph,
         # Noise parameters
         "noise_model": noise_model,
         "noise_level": noise_level,
@@ -552,6 +576,9 @@ def generate_synthetic_dataset(
         output_folder + "/particles.star",
         halfset_indices=None,
         tilt_groups=tilt_groups,
+        micrograph_names=(
+            None if particles_per_micrograph is None else _grouped_micrograph_names(n_images, particles_per_micrograph)
+        ),
     )
 
     return main_image_stack, simulation_info
