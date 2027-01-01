@@ -70,6 +70,14 @@ The input is a 2D STAR file with tilt-series metadata (one row per particle per 
 | `--dose-per-tilt` | From file | Dose per tilt in e/A^2 |
 | `--angle-per-tilt` | From file | Tilt angle increment |
 | `--ntilts` | All | Maximum number of tilts to use |
+| `--shared_contrast_across_tilts` / `--no-shared_contrast_across_tilts` | Shared | With `--correct-contrast`: one contrast per particle, shared by its tilt images (default), or one per tilt image |
+
+With `--correct-contrast`, the contrast (amplitude scale) of a particle is one number shared by all of its tilt
+images, and the latent coordinates are always one per particle. `--no-shared_contrast_across_tilts` estimates a
+separate contrast for each tilt image instead.
+
+`pipeline_with_outliers` is the exception: its rounds estimate one contrast per tilt image unless
+`--shared_contrast_across_tilts` is given, because a bad tilt image is found by its own contrast.
 
 ### CTF models
 

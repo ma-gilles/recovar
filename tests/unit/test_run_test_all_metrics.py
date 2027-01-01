@@ -1,10 +1,9 @@
-from types import SimpleNamespace
-from pathlib import Path
 import json
+from types import SimpleNamespace
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
-import jax.numpy as jnp
 
 pytest.importorskip("jax")
 
@@ -17,15 +16,27 @@ def _logger():
     return SimpleNamespace(info=lambda *_: None, warning=lambda *_: None)
 
 
-def _install_main_runtime_stubs(monkeypatch, tmp_path, *, mean_fsc=0.5, variance_fsc=0.4):
-    class _ArgsParser:
-        def parse_args(self, _cmd):
-            return SimpleNamespace()
+def test_run_recovar_command_runs_the_command_in_its_own_tracked_process(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rtam.perf_tracking, "run_tracked_subprocess", lambda cmd, **kwargs: calls.append((cmd, kwargs)))
 
-    monkeypatch.setattr(rtam.pipeline, "add_args", lambda _p: _ArgsParser())
-    monkeypatch.setattr(rtam.pipeline, "standard_recovar_pipeline", lambda _args: None)
-    monkeypatch.setattr(rtam.compute_state, "add_args", lambda _p: _ArgsParser())
-    monkeypatch.setattr(rtam.compute_state, "compute_state", lambda _args: None)
+    rtam._run_recovar_command("compute_state", ["/data/pipeline_output", "-o", "/data/state"])
+
+    ((cmd, kwargs),) = calls
+    assert cmd == [
+        rtam.sys.executable,
+        "-m",
+        "recovar.command_line",
+        "compute_state",
+        "/data/pipeline_output",
+        "-o",
+        "/data/state",
+    ]
+    assert kwargs == {"check": True}
+
+
+def _install_main_runtime_stubs(monkeypatch, tmp_path, *, mean_fsc=0.5, variance_fsc=0.4):
+    monkeypatch.setattr(rtam, "_run_recovar_command", lambda _command, _cli_args: None)
 
     monkeypatch.setattr(
         rtam,
@@ -1199,3 +1210,16 @@ def test_compute_noise_variance_metrics_accepts_python_lists_for_per_tilt(tmp_pa
     )
     assert "noise_correlation_per_tilt" in scores
     assert len(scores["noise_correlation_per_tilt"]) == 2
+
+
+def test_true_contrasts_follow_the_layout_of_the_estimate():
+    per_image = np.array([1.0, 1.0, 0.5, 0.7, 0.9, 0.9])
+    tilt_groups = np.array([0, 0, 1, 1, 2, 2])
+
+    np.testing.assert_array_equal(rtam.true_contrasts_in_layout_of(np.zeros(6), per_image, None), per_image)
+    np.testing.assert_array_equal(rtam.true_contrasts_in_layout_of(np.zeros(6), per_image, tilt_groups), per_image)
+    np.testing.assert_allclose(rtam.true_contrasts_in_layout_of(np.zeros(3), per_image, tilt_groups), [1.0, 0.6, 0.9])
+    with pytest.raises(ValueError, match="for 6 images"):
+        rtam.true_contrasts_in_layout_of(np.zeros(3), per_image, None)
+    with pytest.raises(ValueError, match="nor the 3 particles"):
+        rtam.true_contrasts_in_layout_of(np.zeros(4), per_image, tilt_groups)

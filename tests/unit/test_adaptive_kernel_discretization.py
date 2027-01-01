@@ -17,12 +17,11 @@ pytest.importorskip("jax")
 
 import jax
 import jax.numpy as jnp
+from helpers.tiny_synthetic import make_tiny_cryo_dataset_with_images
 
 import recovar.heterogeneity.adaptive_kernel_discretization as akd
-
 from recovar.core.configs import ForwardModelConfig
 from recovar.reconstruction import relion_functions
-from helpers.tiny_synthetic import make_tiny_cryo_dataset_with_images
 
 pytestmark = pytest.mark.unit
 
@@ -313,6 +312,43 @@ def test_estimate_multiple_disc_relion_style_returns_finite_volume():
 
     assert first_estimates is not None
     assert opt_halfmaps is not None
+
+
+def test_kernel_batch_premultiplied_images_match_recorded_images_with_contrast():
+    """Premultiplied storage gives the same kernel sums as recorded storage when contrasts are set.
+
+    A stored premultiplied image is the recorded image times the CTF at unit contrast. With per-image
+    contrasts in the CTF parameters, both storages must accumulate the same numerator and denominator.
+    """
+    import dataclasses
+
+    from recovar import core
+
+    cryo = make_tiny_cryo_dataset_with_images(grid_size=8, n_images=6, seed=3)
+    rng = np.random.default_rng(5)
+    half_shape = (cryo.n_images, cryo.image_shape[0] * (cryo.image_shape[1] // 2 + 1))
+    recorded = (rng.standard_normal(half_shape) + 1j * rng.standard_normal(half_shape)).astype(np.complex64)
+    ctf_params = np.array(cryo.CTF_params, dtype=np.float32)
+    rotations = np.asarray(cryo.rotation_matrices, dtype=np.float32)
+    translations = np.zeros((cryo.n_images, 2), dtype=np.float32)
+    noise_variance = np.full((cryo.n_images, int(np.prod(cryo.image_shape))), 2.0, dtype=np.float32)
+
+    cfg = ForwardModelConfig.from_dataset(cryo, disc_type="linear_interp", upsampling_factor=1)
+    cfg_premultiplied = dataclasses.replace(cfg, premultiplied_ctf=True)
+    unit_contrast_ctf = np.asarray(cfg.compute_ctf_half(jnp.asarray(ctf_params)))
+    stored = recorded * unit_contrast_ctf
+    ctf_params[:, core.CTFParamIndex.CONTRAST] *= np.linspace(0.4, 1.7, cryo.n_images, dtype=np.float32)
+
+    def kernel_sums(config, images):
+        return akd._heterogeneity_kernel_batch_from_fft(
+            config, jnp.asarray(images), jnp.asarray(ctf_params), jnp.asarray(rotations), translations, noise_variance
+        )
+
+    rhs_recorded, lhs_recorded = kernel_sums(cfg, recorded)
+    rhs_stored, lhs_stored = kernel_sums(cfg_premultiplied, stored)
+    assert float(jnp.max(jnp.abs(rhs_recorded))) > 0
+    np.testing.assert_allclose(np.asarray(rhs_stored), np.asarray(rhs_recorded), rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(lhs_stored), np.asarray(lhs_recorded), rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.gpu

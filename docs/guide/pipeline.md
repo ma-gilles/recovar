@@ -81,18 +81,46 @@ Instructions below are tabbed for the **CLI** and the **GUI**. [How to launch th
     |------|---------|-------------|
     | `--downsample D` | 256 | Downsample images to box size D before processing (pre-downsamples to disk). Skipped automatically if images are already at or below this size |
     | `--no-downsample` | — | Skip image downsampling before mean reconstruction |
-    | `--ppca-downsample-resolution ANGSTROMS` | `auto` | With `--use-ppca`, fit PPCA at the solvent-masked mean half-map FSC at 0.143. Pass a target in Å, such as `8`, or pass `off` to fit at the pipeline box size |
+    | `--use-ppca` / `--no-use-ppca` | `--use-ppca` | Heterogeneity estimator: PPCA (default, needs a CUDA GPU) or the covariance estimator. See [Heterogeneity estimator](#heterogeneity-estimator) |
+    | `--ppca-zdim` | 10 | With PPCA: number of components fitted. The embeddings of the smaller `--zdim` values are stored too |
+    | `--ppca-downsample-resolution ANGSTROMS` | `auto` | With PPCA, fit at the solvent-masked mean half-map FSC at 0.143. Pass a target in Å, such as `8`, or pass `off` to fit at the pipeline box size |
+    | `--ppca-loading-uncertainty` | on with PPCA | Account for the uncertainty of the PPCA components when estimating per-image coordinates and contrast, which removes most of the upward bias of the estimated contrast |
     | `--poses` | Auto | Poses file (`.pkl`). Auto-extracted from `.star`/`.cs` |
     | `--ctf` | Auto | CTF file (`.pkl`). Auto-extracted from `.star`/`.cs` |
     | `--focus-mask` | None | Focus mask for targeted heterogeneity |
     | `--mask-dilate-iter` | 0 | Dilate the mask by this many iterations |
-    | `--zdim` | 1,2,4,10,20 | PCA dimensions for embedding |
+    | `--zdim` | 1,2,4,10,20 | PCA dimensions for embedding. With PPCA, those up to `--ppca-zdim` |
     | `--only-mean` | False | Only compute the mean (fast, for verifying setup) |
     | `--correct-contrast` | False | Estimate and correct amplitude scaling |
     | `--lazy` | False | Lazy loading for large datasets |
     | `--multi-gpu` | False | Multi-GPU parallelization (experimental) |
 
     RECOVAR picks an even fitting box that retains the requested frequency when the input sampling permits. If there is no solvent mask or measurable FSC crossing, `auto` uses the pipeline box size. PPCA components are exported on the pipeline grid and the fitting box and voxel size are recorded in `ppca_info.downsample`.
+
+## Heterogeneity estimator
+
+The principal components and per-image coordinates are estimated by probabilistic PCA (PPCA) fitted
+by EM, unless `--no-use-ppca` selects the covariance estimator of earlier releases. The PPCA defaults:
+
+| Option | Default with PPCA | What it does |
+|--------|-------------------|--------------|
+| `--ppca-crossfit` | on | The components are re-fitted without each half-set; the eigenvalues, the contrast prior and the coordinates of an image use the components fitted without it, which removes the shrinkage of the eigenvalues and the overfit of the coordinates to the images that selected the components ([math](../math/ppca_crossfit.md)) |
+| `--ppca-crossfit-noise-scale` | on | One noise scale of the latent coordinates, for the variance the components leave out |
+| `--ppca-loading-uncertainty` | on | Variational E-step: the coordinates and contrast account for the uncertainty of the components ([math](../math/ppca_loading_uncertainty.md)) |
+| `--ppca-pc-prior` | `ml` | One prior variance per component and Fourier shell, fitted by type-II maximum likelihood: weak components are shrunk, unsupported ones switched off |
+| `--ppca-fit-contrast` | `mean` | With `--correct-contrast`: while the components are fitted, the contrast scales the mean only and the coordinates carry the amplitude of the deviation, which keeps the contrast unbiased when many components are fitted or the images are noisy ([math](../math/contrast_in_ppca_em.md)). The coordinates and contrasts written out use the full model, contrast times mean plus deviation |
+| `--ppca-tilt-latent` | `particle` for tilt series, `image` otherwise | Tilt series: while the components are fitted, the tilt images of a particle share one set of coordinates and one contrast. That fit compares the images of each half-set with the mean of the other half-set (`--ppca-fit-mean otherhalf`), starts the prior of the components from the signal spectrum of the mean (`--ppca-prior-mean spectrum`) and updates it with MacKay's rule (`--ppca-pc-prior-update mackay`); single particles keep `halfsets`, `fit` and `em` ([math](../math/contrast_in_ppca_em.md)) |
+| `--ignore-zero-frequency` | on | The zero frequency of the images (their mean) is not fitted |
+| `--ppca-em-iters` | 40 | EM iterations |
+| `--ppca-zdim` | 10 | Components fitted; the embeddings of the smaller `--zdim` values are the leading marginals of this fit |
+
+Any of them can be turned off (`--no-ppca-crossfit`, `--ppca-pc-prior shared`, ...). Compared with the
+covariance estimator, PPCA:
+
+- needs a CUDA GPU (`--accept-cpu` runs need `--no-use-ppca`);
+- takes about twice as long;
+- writes the embeddings of the `--zdim` values up to `--ppca-zdim` only (pass `--ppca-zdim 20` for a 20-dimensional embedding);
+- does not use `--low-memory-option` or `--very-low-memory-option`, which plan the covariance estimation; it takes the GPU budget (`--gpu-budget-gb`, else the planner's) to size its EM batches, so one EM step plans for at most half of it.
 
 ## Execution settings
 
@@ -155,7 +183,7 @@ Instructions below are tabbed for the **CLI** and the **GUI**. [How to launch th
 | `--n-gpus` | All | Number of GPUs to use |
 | `--keep-intermediate` | False | Save intermediate results |
 | `--accept-cpu` | False | Allow running without GPU |
-| `--ignore-zero-frequency` | False | Useful if images are normalized to zero mean |
+| `--ignore-zero-frequency` | on with PPCA, off with `--no-use-ppca` | Do not fit the zero frequency of the images (useful if they are normalized to zero mean) |
 | `--low-memory-option` | False | Lower memory for covariance estimation |
 | `--very-low-memory-option` | False | Lowest memory for covariance estimation |
 
@@ -260,9 +288,9 @@ When using the **project system** (`--project`), pipeline output is placed into 
 ## Tips
 
 - **Downsample**: 256 by default; drop to 128 for faster runs, or `--no-downsample` to keep the original box size.
-- **zdim**: the default `1,2,4,10,20` is usually enough; for publication you can also try `--zdim 40`.
+- **zdim**: the default `1,2,4,10,20` is usually enough; with PPCA (the default) the dimensions up to `--ppca-zdim` (10) are written; for more pass `--ppca-zdim 20`.
 - **n-images**: 10000-50000 for initial exploration, all images for the final run.
 - **--correct-contrast**: enable unless the data is already contrast-corrected.
 - **Quick check**: `--only-mean` computes only the mean reconstruction — a fast way to verify data, mask, and CTF before a full run.
 - **Large datasets** (>500k particles): `--lazy` plus `--downsample 128`.
-- **Out of GPU memory**: `--low-memory-option` or `--very-low-memory-option`, or set `--gpu-budget-gb 8`.
+- **Out of GPU memory**: with `--no-use-ppca`, `--low-memory-option` or `--very-low-memory-option`, or set `--gpu-budget-gb 8`.

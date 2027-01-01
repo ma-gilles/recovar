@@ -917,6 +917,18 @@ def batch_backproject(
     )(images, rot6, volumes, **kw)
 
 
+_PER_IMAGE_KERNEL_INDEX_LIMIT = 2**31
+
+
+def max_images_per_image_backproject(half_volume_size: int) -> int:
+    """Largest image count :func:`per_image_backproject` can take for this half-volume size.
+
+    The kernel addresses ``volumes`` with a 32-bit index ``voxel * n_images + image``, so
+    ``half_volume_size * n_images`` must stay below 2**31.
+    """
+    return max(1, (_PER_IMAGE_KERNEL_INDEX_LIMIT - 1) // int(half_volume_size))
+
+
 @functools.partial(jax.jit, static_argnums=(3, 4, 5))
 def per_image_backproject(
     volumes: jax.Array,
@@ -934,6 +946,12 @@ def per_image_backproject(
     ``result @ second_moments_tri -> (half_vol, n_channels)``. The stored frequencies
     follow the half-volume reconstruction crop of :func:`backproject`.
     """
+    half_volume_size, n_images = volumes.shape
+    if n_images > max_images_per_image_backproject(half_volume_size):
+        raise ValueError(
+            f"per_image_backproject: {half_volume_size} voxels x {n_images} images overflows the kernel's "
+            f"32-bit index; use at most {max_images_per_image_backproject(half_volume_size)} images per call"
+        )
     _ensure_per_image_ffi()
     N0, N1, N2 = volume_shape
     H, W = image_shape

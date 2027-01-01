@@ -183,8 +183,8 @@ def _heterogeneity_kernel_batch_from_fft(
     rotation_matrices,
     translations,
     noise_variance,
-    Ft_y: jax.Array = None,
-    Ft_ctf: jax.Array = None,
+    Ft_y: jax.Array | None = None,
+    Ft_ctf: jax.Array | None = None,
     upsample_ctf: bool = True,
 ):
     """Backproject half-spectrum images into heterogeneity kernel accumulators.
@@ -220,8 +220,8 @@ def _heterogeneity_kernel_batch_from_fft_explicit(
     rotation_matrices,
     translations,
     noise_variance,
-    Ft_y: jax.Array = None,
-    Ft_ctf: jax.Array = None,
+    Ft_y: jax.Array | None = None,
+    Ft_ctf: jax.Array | None = None,
     upsample_ctf: bool = False,
 ):
     from recovar.core.geometry import translate_images
@@ -235,7 +235,13 @@ def _heterogeneity_kernel_batch_from_fft_explicit(
 
     # Pre-compute CTF once (reused for both image and weight backprojections)
     ctf = config.compute_ctf_half(ctf_params)
-    if not config.premultiplied_ctf:
+    if config.premultiplied_ctf:
+        # A stored image is C (c C slice + noise), with C the CTF at unit contrast and c the per-image
+        # contrast that ``set_contrasts`` keeps in the CTF parameters. Its noise variance is C^2 sigma^2, so
+        # the least-squares numerator is sum_i c_i y_i / sigma^2: the CTF is already applied, the contrast is
+        # not. The denominator below, sum_i (c_i C_i)^2 / sigma^2, is the same for both storages.
+        half_images = half_images * ctf_params[:, core.CTFParamIndex.CONTRAST, None]
+    else:
         half_images = half_images * ctf
 
     # TODO: remove max_r=None once the default max_r clipping is resolved globally.
@@ -2231,7 +2237,7 @@ def get_degree_of_each_term(max_pol_degree):
         return np.array([0, 1, 1, 1])
     if max_pol_degree == 2:
         return np.array([0, 1, 1, 1, 2, 2, 2, 2, 2, 2])
-    assert NotImplementedError
+    raise NotImplementedError(f"max_pol_degree={max_pol_degree} is not supported")
 
 
 def test_multiple_disc2(experiment_dataset, noise_variance, discretization_params, prior_inverse_covariance):

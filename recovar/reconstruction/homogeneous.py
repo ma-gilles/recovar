@@ -5,9 +5,9 @@ import time
 from dataclasses import dataclass
 
 import numpy as np
-from recovar.utils.nvtx_shim import nvtx
 
 from recovar.reconstruction import regularization
+from recovar.utils.nvtx_shim import nvtx
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ class MeanEstimate:
     corrected1reg: np.ndarray
     lhs: np.ndarray
     prior: np.ndarray
-    cubic_coeffs: np.ndarray = None  # precomputed spline coefficients for combined
+    cubic_coeffs: np.ndarray | None = None  # precomputed spline coefficients for combined
 
     def negate(self):
         """Flip sign of all mean volumes (for uninverting data)."""
@@ -55,6 +55,25 @@ NVTX_DOMAIN_HOMO = "homogeneous"
 
 
 @nvtx.annotate("get_mean_conformation_relion", color="blue", domain=NVTX_DOMAIN_HOMO)
+def get_regularized_mean_of_images(dataset, batch_size, noise_variance, mean_prior, upsampling_factor=2):
+    """Regularized mean of the images of ``dataset`` under a given spectral prior.
+
+    The reconstruction that :func:`get_mean_conformation_relion` makes of each half-set
+    (``corrected0reg``, ``corrected1reg``), for any set of images: ``mean_prior`` is the prior
+    that function returns, ``noise_variance`` the one it was called with.
+    """
+    from recovar.reconstruction import relion_functions
+
+    ft_ctf, ft_y = relion_functions.relion_style_triangular_kernel(
+        dataset, noise_variance.astype(np.float32), batch_size, upsampling_factor=upsampling_factor
+    )
+    return np.array(
+        relion_functions.post_process_from_filter_v2(
+            ft_ctf, ft_y, dataset.volume_shape, upsampling_factor, tau=mean_prior
+        )
+    )
+
+
 def get_mean_conformation_relion(
     dataset,
     batch_size,

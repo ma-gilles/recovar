@@ -470,3 +470,98 @@ class TestMultiMaskRibosembly:
         print(f"\n  Contrast+multimask EM: eigenvalues = {S}")
         print(f"  Median estimated contrast: {median_c:.3f}")
         assert 0.3 < median_c < 2.0, f"Median contrast {median_c} out of range"
+
+    @staticmethod
+    def _em_inputs(ribosembly_data, n_images, seed, basis_size=4, contrast_std=0.0):
+        vol_shape = ribosembly_data["vol_shape"]
+        cryo, assignments = _simulate_dataset(
+            ribosembly_data["vols_fourier"],
+            vol_shape,
+            n_images=n_images,
+            noise_level=1.0,
+            contrast_std=contrast_std,
+            seed=seed,
+        )
+        half_vol = int(np.prod(ftu.volume_shape_to_half_volume_shape(vol_shape)))
+        rng = np.random.default_rng(0)
+        W_init = (
+            rng.normal(size=(half_vol, basis_size)) * 0.01 + 1j * rng.normal(size=(half_vol, basis_size)) * 0.01
+        ).astype(np.complex64)
+        return {
+            "dataset": cryo,
+            "assignments": assignments,
+            "mean": ribosembly_data["vols_fourier"].mean(axis=0),
+            "W_init": W_init,
+            "W_prior": np.ones((int(np.prod(vol_shape)), basis_size), dtype=np.float32),
+            "mask": np.maximum(ribosembly_data["mask_left"], ribosembly_data["mask_right"]),
+        }
+
+    def test_full_em_crossfit(self, ribosembly_data, monkeypatch):
+        """Cross-fitted EM: same subspace as the joint fit, a covariance fit on other images, finite outputs."""
+        from recovar.ppca import ppca as ppca_module
+        from recovar.ppca.contrast_posterior import make_contrast_quadrature
+
+        n_images, q = 600, 4
+        d = self._em_inputs(ribosembly_data, n_images=n_images, seed=11, contrast_std=0.3)
+        nodes, weights = make_contrast_quadrature(rule="gauss_legendre", interval=(0.0, 2.0), n_nodes=16)
+        arguments = dict(
+            EM_iter=6,
+            volume_mask=d["mask"],
+            return_posterior_info=True,
+            contrast_mode="marginalize",
+            contrast_grid=np.array(nodes),
+            contrast_weights=np.array(weights),
+        )
+        # The joint loadings are read where the cross-fit receives them: a second joint fit differs
+        # from run to run on the GPU (relative difference of the loadings 5e-4 in one measured pair).
+        joint_loadings = []
+        crossfit_latent_model = ppca_module._crossfit_latent_model
+
+        def recording_crossfit_latent_model(datasets_and_loadings, mean_for_slicing, W_half, *args, **kwargs):
+            joint_loadings.append(np.asarray(W_half))
+            return crossfit_latent_model(datasets_and_loadings, mean_for_slicing, W_half, *args, **kwargs)
+
+        monkeypatch.setattr(ppca_module, "_crossfit_latent_model", recording_crossfit_latent_model)
+        U, S, W, ez, smz, info = ppca_module.EM(
+            d["dataset"], d["mean"], d["W_init"], d["W_prior"], crossfit_images=np.arange(n_images), **arguments
+        )
+
+        # The loadings used for the images of a half-set are a fit that never read those images.
+        halfsets = ppca_module._materialize_halfsets(d["dataset"])
+        fit_arguments = {name: value for name, value in arguments.items() if name != "return_posterior_info"}
+        W_without_0 = np.asarray(
+            ppca_module.EM(
+                d["dataset"], d["mean"], d["W_init"], d["W_prior"], fit_datasets=[halfsets[1]], **fit_arguments
+            )[2]
+        )
+        for k in range(2):
+            n_half = halfsets[k].n_images
+            assert n_half in (n_images // 2, n_images - n_images // 2)
+        # Cosines between the span of that fit and the joint one, as the cross-fit reports them.
+        (W_joint,) = joint_loadings
+        U_joint_real, S_joint, _ = ppca_module._orthonormalize_W_to_basis(W_joint, ribosembly_data["vol_shape"])
+        _, _, cosines = ppca_module._fold_span_bases(W_without_0, U_joint_real, ribosembly_data["vol_shape"])
+        np.testing.assert_allclose(np.sort(cosines), np.sort(info["crossfit"]["subspace_cosines"][0]), atol=2e-3)
+
+        crossfit = info["crossfit"]
+        print(f"\n  eigenvalues: joint {np.asarray(S_joint)}, cross-fitted {np.asarray(S)}")
+        print(f"  cosines {crossfit['subspace_cosines']}, EM steps {crossfit['n_iterations']}")
+        print(f"  contrast prior std {crossfit['contrast_variance'] ** 0.5:.3f} (simulated 0.3)")
+        assert ez.shape == (n_images, q) and smz.shape == (n_images, q, q)
+        assert np.all(np.isfinite(ez)) and np.all(np.isfinite(smz)) and np.all(np.isfinite(np.asarray(S)))
+        assert crossfit["n_images"] == n_images and crossfit["n_iterations"] < 1000
+        assert crossfit["subspace_cosines"].shape == (2, q)
+        assert np.all(crossfit["subspace_cosines"] > 0.0) and np.all(crossfit["subspace_cosines"] < 1.0 + 1e-4)
+        assert 0.1 < crossfit["contrast_variance"] ** 0.5 < 0.6
+        # The subspace is that of the joint fit; only the scale and the rotation within it change.
+        U = np.asarray(U)
+        coefficients = np.linalg.lstsq(W_joint, U, rcond=None)[0]
+        span_residual = np.linalg.norm(W_joint @ coefficients - U) / np.linalg.norm(U)
+        print(f"  components outside the span of the joint loadings: {span_residual:.2e}")
+        assert span_residual < 1e-3
+        # Posterior covariances are positive definite, and the likelihood-only outputs are there.
+        covariances = smz - np.einsum("ni,nj->nij", ez, ez)
+        assert np.all(np.linalg.eigvalsh(0.5 * (covariances + np.swapaxes(covariances, 1, 2))) > 0)
+        assert info["likelihood_mean"].shape == (n_images, q)
+        assert info["likelihood_precision"].shape == (n_images, q, q)
+        assert np.all(np.linalg.eigvalsh(info["likelihood_precision"].astype(np.float64)) > -1e-6)

@@ -18,6 +18,11 @@ hide:
 
 ---
 
+!!! note "Update: PPCA is now the default estimator"
+    `recovar pipeline` now estimates the principal components and per-image coordinates with probabilistic
+    PCA (PPCA). To use the earlier covariance (PCA) estimator, pass `--no-use-ppca`. PPCA needs a CUDA GPU and
+    takes about twice as long. See [Heterogeneity estimator](guide/pipeline.md#heterogeneity-estimator).
+
 ## Why RECOVAR?
 
 - **Highest resolution** on [CryoBench](https://cryobench.cs.princeton.edu)

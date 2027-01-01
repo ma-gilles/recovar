@@ -18,6 +18,7 @@ from collections import Counter, OrderedDict
 from typing import Dict, List, Optional
 
 import grain.python as grain
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -512,29 +513,41 @@ class TiltSeriesDataset(ParticleImageDataset):
 
 
 @nvtx.annotate("collate_to_jax", color="magenta", domain=NVTX_DOMAIN_DATA_IO)
+def _host_index_array(values):
+    """Index-like batch column as a host array with the dtype JAX would give it.
+
+    Indices are only ever used on the host (metadata lookups, bookkeeping). Sending them
+    through the device from the prefetch thread has returned image bytes in place of the
+    indices (two pipeline runs in about a thousand stopped with ``IndexError: index
+    1140237370 is out of bounds``; that value is the float32 493.28), so they stay on the host.
+    """
+    values = np.asarray(values)
+    return np.array(values, dtype=jax.dtypes.canonicalize_dtype(values.dtype), copy=True)
+
+
 def _collate_batch_to_jax(batch):
-    """Convert a batch of dataset items to JAX arrays.
+    """Convert a batch of dataset items to arrays: image data on the device, indices on the host.
 
     Handles multiple input formats:
     - ``None`` → ``None``
-    - A single numpy array → ``jnp.asarray``
-    - A list of numpy arrays → concatenate along axis 0
+    - A single numpy array → ``jnp.asarray`` (integer and boolean arrays stay numpy)
+    - A list of numpy arrays → concatenate along axis 0, then as above
+    - A list of scalars → host numpy array
     - A list of tuples/lists → transpose then collate each column
     """
     if batch is None:
         return None
     if isinstance(batch, np.ndarray):
-        return jnp.asarray(batch)
+        return _host_index_array(batch) if batch.dtype.kind in "iub" else jnp.asarray(batch)
 
     if isinstance(batch[0], np.ndarray):
-        if len(batch) == 1:
-            return jnp.asarray(batch[0])
-        return jnp.asarray(np.concatenate(batch, axis=0))
+        joined = batch[0] if len(batch) == 1 else np.concatenate(batch, axis=0)
+        return _host_index_array(joined) if joined.dtype.kind in "iub" else jnp.asarray(joined)
 
     if isinstance(batch[0], (tuple, list)):
         return [_collate_batch_to_jax(list(samples)) for samples in zip(*batch)]
 
-    return jnp.asarray(batch)
+    return _host_index_array(batch)
 
 
 # ---------------------------------------------------------------------------

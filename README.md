@@ -2,6 +2,8 @@
 
 RECOVAR analyzes conformational heterogeneity in cryo-EM and cryo-ET datasets. It reconstructs volumes, estimates conformational density in latent space, and identifies the image subsets associated with specific volume features.
 
+> **Update:** `recovar pipeline` now estimates the principal components and per-image coordinates with probabilistic PCA (PPCA) by default. To use the earlier covariance (PCA) estimator, pass `--no-use-ppca`. PPCA needs a CUDA GPU and takes about twice as long. See [Heterogeneity estimator](https://ma-gilles.github.io/recovar/guide/pipeline/#heterogeneity-estimator).
+
 **[Full Documentation](https://ma-gilles.github.io/recovar)** | **[Paper](https://www.pnas.org/doi/abs/10.1073/pnas.2419140122)**
 
 

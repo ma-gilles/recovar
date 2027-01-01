@@ -190,10 +190,6 @@ def compute_cluster_fsc_scores(
 
         cluster_center = cluster_centers[cluster_idx]
 
-        # Create temporary directory for this cluster
-        temp_dir = f"/tmp/cluster_{cluster_idx}_reconstruction"
-        os.makedirs(temp_dir, exist_ok=True)
-
         halfmaps = [None, None]
         used_particles = [[], []]  # Track which particles are used for each halfmap
 
@@ -377,12 +373,6 @@ def compute_cluster_fsc_scores(
         logger.info(
             "Cluster %s: FSC=%.3f, AUC=%.3f, vs-mean_FSC=%.3f", cluster_idx, fsc_score, fsc_auc, fsc_vs_mean_score
         )
-
-        # Clean up temporary directory
-        import shutil
-
-        if os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir)
 
     # Save all combined reconstructions in a single stacked file
     if save_reconstructions and output_folder is not None and len(all_combined_reconstructions) > 0:
@@ -1635,6 +1625,22 @@ def plot_umap_visualization(
     return umap_data
 
 
+def _elbow_threshold(sorted_scores):
+    """Threshold in the gap next to the sharpest bend of the sorted scores.
+
+    The bend is where the second difference is largest in magnitude, and the threshold is the middle
+    of the larger of the two gaps that meet there. A step between two flat groups of scores has a
+    bend of the same size on each side; both give the middle of the step. Taking the score at the
+    bend instead put the threshold on the highest score of the lower group or on the lowest score
+    of the upper group, whichever bend was larger by rounding, so that the highest cluster of the
+    lower group was junk in one run and not in the next.
+    """
+    gaps = np.diff(sorted_scores)
+    bend = int(np.argmax(np.abs(np.diff(gaps))))
+    low = bend if gaps[bend] >= gaps[bend + 1] else bend + 1
+    return 0.5 * (sorted_scores[low] + sorted_scores[low + 1])
+
+
 def detect_junk_clusters(
     fsc_scores,
     fsc_auc_scores,
@@ -1683,10 +1689,7 @@ def detect_junk_clusters(
         sorted_scores = np.sort(scores)
 
         if len(sorted_scores) > 3:
-            diff1 = np.diff(sorted_scores)
-            diff2 = np.diff(diff1)
-            elbow_idx = np.argmax(np.abs(diff2)) + 1
-            threshold = sorted_scores[elbow_idx]
+            threshold = _elbow_threshold(sorted_scores)
         else:
             threshold = np.percentile(scores, percentile_threshold)
 

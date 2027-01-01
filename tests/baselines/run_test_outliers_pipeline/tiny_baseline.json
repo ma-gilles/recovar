@@ -1,9 +1,9 @@
 {
-  "inlier_count_round_1": 27.0,
-  "outlier_count_round_1": 473.0,
-  "outlier_f1_round_1": 0.34904013961605584,
-  "outlier_precision_round_1": 0.21141649048625794,
+  "inlier_count_round_1": 790.5,
+  "outlier_count_round_1": 209.5,
+  "outlier_f1_round_1": 0.9768,
+  "outlier_precision_round_1": 0.9546,
   "outlier_recall_round_1": 1.0,
-  "total_images": 500.0,
-  "true_outlier_count": 100.0
+  "total_images": 1000.0,
+  "true_outlier_count": 200.0
 }

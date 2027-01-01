@@ -44,11 +44,19 @@ tests/baselines/
   compute_state_regression/                 # compute_state baselines
   pipeline_functions_isolated/              # Per-function baselines
   pipeline_with_indices/                    # Subset selection baselines
-  */perf_baseline*.json                     # Performance baselines (auto-updated per GPU)
+  */perf*.json                              # Performance baselines (one entry per GPU model)
 ```
 
 **Quality baselines** (`all_scores*.json`): Sacred. From OLD code. NEVER auto-update.
-**Performance baselines** (`perf_baseline*.json`): From NEW code. Auto-updated if missing hardware entry. Warn on regression, don't fail.
+**Performance baselines** (`perf*.json`): From NEW code, one entry per GPU model. Warn on regression, don't fail. A GPU model without an entry is not compared.
+
+Each stage holds wall time, peak GPU memory and peak host memory (`recovar/perf_tracking.py`):
+- GPU peak: the allocator's own peak when the stage runs a command in its own process (exact). A stage that runs in the test process after a larger one has only a 10 Hz sample, a lower bound, and is marked `peak_gpu_memory_sampled`.
+- A stage that runs a command: the memory the calling process holds when the command starts, plus the command's exact peak.
+
+Rebuild them from at least three runs per GPU model, never from one (the same code varies by 10-20% from node to node):
+1. Run the long tests with `RECOVAR_PERF_RECORD_DIR=<dir>` (one directory per run; `scripts/run_tests_parallel.sh` sets it).
+2. `python scripts/update_perf_baselines.py --dry-run <dir> [<dir> ...]`, then without `--dry-run`. It writes the median per stage and GPU model.
 
 ### Baseline generation workflow
 1. **Current code** generates synthetic datasets

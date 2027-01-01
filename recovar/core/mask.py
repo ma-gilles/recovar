@@ -68,6 +68,14 @@ def masking_options(
         input_mask = utils.load_mrc(volume_mask_option).astype(np.float32)
 
         if keep_input_mask:
+            if input_mask.shape != tuple(volume_shape):
+                # The pipeline downsamples large boxes (to 256 by default) while the mask file stays at
+                # the original box. Resample the soft mask to the working grid; it is otherwise kept as is.
+                logger.info("Resampling input mask from %s to %s", input_mask.shape, tuple(volume_shape))
+                input_mask = skimage.transform.resize(
+                    input_mask, tuple(volume_shape), order=1, anti_aliasing=True, preserve_range=True
+                )
+                input_mask = np.clip(input_mask, 0.0, 1.0).astype(np.float32)
             volume_mask = input_mask
             # Use a separate boolean base for dilation, keeping the (soft) input
             # mask intact for soft masking. A mask loaded from an .mrc carries tiny

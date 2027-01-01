@@ -5,17 +5,14 @@ import math
 import os
 import pickle
 import sys
-import time
 from pathlib import Path
 
 import jax
 import matplotlib.pyplot as plt
 import numpy as np
-import psutil
 
 import recovar.core.fourier_transform_utils as fourier_transform_utils
-from recovar import utils
-from recovar.commands import compute_state, pipeline
+from recovar import perf_tracking, utils
 from recovar.output import metrics, output, plot_utils
 from recovar.simulation import simulator, synthetic_dataset
 
@@ -89,59 +86,20 @@ def _gpu_name():
     return "cpu"
 
 
-def _perf_snapshot():
-    """Capture a wall-clock + memory snapshot.
+# One implementation, shared with the performance checks of the tests (recovar/perf_tracking.py).
+_perf_snapshot = perf_tracking.perf_snapshot
+_stage_perf = perf_tracking.stage_perf
 
-    Returns a dict with:
-    - wall_time: time.monotonic() value
-    - cpu_rss_bytes: current process RSS
-    - gpu_bytes_in_use: JAX bytes currently allocated (or 0)
-    - gpu_peak_bytes: JAX peak_bytes_in_use (cumulative, or 0)
+
+def _run_recovar_command(command, cli_args):
+    """Run ``recovar <command> <cli_args>`` in its own process, as a user does.
+
+    The GPU allocator reports only the highest use since its process started. A stage that runs in
+    this process after one that used more memory therefore has no exact peak, only what the sampling
+    thread happened to see (``perf_tracking.stage_perf``). In its own process the stage's peak is the
+    allocator's own number.
     """
-    snap = {
-        "wall_time": time.monotonic(),
-        "cpu_rss_bytes": psutil.Process(os.getpid()).memory_info().rss,
-        "gpu_bytes_in_use": 0,
-        "gpu_peak_bytes": 0,
-    }
-    try:
-        stats = jax.local_devices()[0].memory_stats()
-        if stats:
-            snap["gpu_bytes_in_use"] = stats.get("bytes_in_use", 0)
-            snap["gpu_peak_bytes"] = stats.get("peak_bytes_in_use", 0)
-    except Exception:
-        pass
-    return snap
-
-
-def _stage_perf(before, after):
-    """Compute per-stage performance from two snapshots.
-
-    GPU peak during stage: JAX's ``peak_bytes_in_use`` is cumulative and
-    cannot be reset.  We use the following heuristic:
-
-    - If the global peak *increased* during this stage
-      (``after.gpu_peak > before.gpu_peak``), the new peak happened during
-      this stage: ``stage_peak = after.gpu_peak``.
-    - Otherwise the peak was set by an earlier stage, so our best estimate
-      is ``max(before.gpu_in_use, after.gpu_in_use)`` — the higher of the
-      two endpoint measurements.
-
-    This gives the absolute peak GPU allocation (not delta) attributable
-    to the stage.  ``peak_gpu_memory_gb`` is therefore comparable across
-    stages and across runs.
-    """
-    wall = after["wall_time"] - before["wall_time"]
-    cpu_peak_bytes = max(before["cpu_rss_bytes"], after["cpu_rss_bytes"])
-    if after["gpu_peak_bytes"] > before["gpu_peak_bytes"]:
-        gpu_stage_peak = after["gpu_peak_bytes"]
-    else:
-        gpu_stage_peak = max(before["gpu_bytes_in_use"], after["gpu_bytes_in_use"])
-    return {
-        "wall_seconds": round(wall, 2),
-        "peak_cpu_memory_gb": round(cpu_peak_bytes / 1e9, 3),
-        "peak_gpu_memory_gb": round(gpu_stage_peak / 1e9, 3),
-    }
+    perf_tracking.run_tracked_subprocess([sys.executable, "-m", "recovar.command_line", command, *cli_args], check=True)
 
 
 # ---------------------------------------------------------------------------
@@ -580,6 +538,29 @@ def load_u_real_for_metrics(pipeline_output, n_pcs):
     return np.asarray(pipeline_output.get_u_real(n_pcs))
 
 
+def true_contrasts_in_layout_of(estimated, per_image_contrast, tilt_groups):
+    """True contrasts in the layout of the estimate: one per image, or one per tilt-series particle.
+
+    A tilt series run with the contrast shared by the tilt images of a particle (the pipeline's
+    default) stores one contrast per particle, in the order of the particle index ``tilt_groups``.
+    The truth per particle is then the mean of the true contrasts of its tilt images.
+    """
+    estimated = np.asarray(estimated).reshape(-1)
+    per_image_contrast = np.asarray(per_image_contrast).reshape(-1)
+    if estimated.shape == per_image_contrast.shape:
+        return per_image_contrast
+    if tilt_groups is None:
+        raise ValueError(f"{estimated.size} estimated contrasts for {per_image_contrast.size} images")
+    tilt_groups = np.asarray(tilt_groups).reshape(-1)
+    counts = np.bincount(tilt_groups)
+    if tilt_groups.shape != per_image_contrast.shape or estimated.shape != counts.shape or np.any(counts == 0):
+        raise ValueError(
+            f"{estimated.size} estimated contrasts match neither the {per_image_contrast.size} images "
+            f"nor the {counts.size} particles"
+        )
+    return np.bincount(tilt_groups, weights=per_image_contrast) / counts
+
+
 def load_unsorted_embedding_component(pipeline_output, entry, key, cache=None):
     """
     Load one unsorted embedding component in original (simulation) order.
@@ -716,6 +697,21 @@ def main():
     parser.add_argument("--noise-level", type=float, default=0.1, help="Noise level for the test dataset")
     parser.add_argument("--noise-model", type=str, default="radial", help="Noise model for the test dataset")
     parser.add_argument("--new-noise-est", action="store_true", help="Use new noise estimation method")
+    parser.add_argument(
+        "--use-ppca",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Run the pipeline with PPCA, the pipeline's default estimator. Off by default here: the quality "
+        "baselines of this test are runs of the covariance estimator of the published code.",
+    )
+    parser.add_argument(
+        "--shared-contrast-across-tilts",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Tilt series: one contrast per particle, shared by its tilt images, the pipeline's default. Off by "
+        "default here: the quality baselines of this test are runs with one contrast per tilt image, as in the "
+        "published code.",
+    )
     parser.add_argument(
         "--generate-pdb-volumes",
         action="store_true",
@@ -953,13 +949,15 @@ def main():
 
     if args.new_noise_est:
         cmd.append("--new-noise-est")
+    cmd.append("--use-ppca" if getattr(args, "use_ppca", False) else "--no-use-ppca")
+    if args.tomo_tilts > 0:
+        shared = getattr(args, "shared_contrast_across_tilts", False)
+        cmd.append("--shared_contrast_across_tilts" if shared else "--no-shared_contrast_across_tilts")
 
-    pipeline_parser = pipeline.add_args(argparse.ArgumentParser())
-    pipeline_args = pipeline_parser.parse_args(cmd)
-    logger.info("\nRunning pipeline, as if:")
-    logger.info("recovar %s", " ".join(cmd))
+    logger.info("\nRunning pipeline:")
+    logger.info("recovar pipeline %s", " ".join(cmd))
     _snap_before_pipeline = _perf_snapshot()
-    pipeline.standard_recovar_pipeline(pipeline_args)
+    _run_recovar_command("pipeline", cmd)
     perf["pipeline"] = _stage_perf(_snap_before_pipeline, _perf_snapshot())
 
     pipeline_output_dir = os.path.join(dataset_dir, "pipeline_output")
@@ -991,7 +989,6 @@ def main():
     latent_points_path = os.path.join(dataset_dir, "latent_points.txt")
     np.savetxt(latent_points_path, zs_assignment)
 
-    cs_parser = compute_state.add_args(argparse.ArgumentParser())
     cmd = [
         f"{dataset_dir}/pipeline_output",
         "-o",
@@ -1000,12 +997,10 @@ def main():
         latent_points_path,
         "--save-all-estimates",
     ]
-    cs_args = cs_parser.parse_args(cmd)
-
-    logger.info("\nRunning compute_state, as if:")
+    logger.info("\nRunning compute_state:")
     logger.info("recovar compute_state %s", " ".join(cmd))
     _snap_before_cs = _perf_snapshot()
-    compute_state.compute_state(cs_args)
+    _run_recovar_command("compute_state", cmd)
     perf["compute_state"] = _stage_perf(_snap_before_cs, _perf_snapshot())
 
     # Metrics and plots
@@ -1148,7 +1143,11 @@ def main():
     _, averaged_variance = metrics.variance_of_zs(unsorted_zs, particle_assignment)
     all_scores["embedding_squared_error_10"] = averaged_variance
 
-    gt_contrasts = synt.contrasts
+    gt_contrasts = true_contrasts_in_layout_of(
+        load_unsorted_embedding_component(pipeline_output, "contrasts", 4, cache=embedding_cache),
+        synt.contrasts,
+        sim_info.get("tilt_groups") if tilt_series else None,
+    )
     for zdim_val in [4, 10]:
         for noreg in [False, True]:
             entry = "contrasts_noreg" if noreg else "contrasts"

@@ -55,7 +55,8 @@ _COMMANDS_WITH_MEMORY_ARGS = frozenset(
 )
 
 # Subcommands that accept ``--accept-cpu``. Today only the pipeline
-# entry points; everything else honors JAX_PLATFORMS=cpu via env var.
+# entry points; everything else honors JAX_PLATFORMS=cpu via env var. On the
+# CPU they also get ``--no-use-ppca``: PPCA, the default estimator, needs a GPU.
 _COMMANDS_WITH_ACCEPT_CPU = frozenset({"pipeline", "pipeline_with_outliers"})
 
 
@@ -293,7 +294,7 @@ def main():
         if cmd in _COMMANDS_WITH_MEMORY_ARGS:
             argv.extend(forward_argv)
         if run_on_cpu and cmd in _COMMANDS_WITH_ACCEPT_CPU:
-            argv.append("--accept-cpu")
+            argv.extend(["--accept-cpu", "--no-use-ppca"])
         return argv
 
     def pipeline_argv(*pos: str, output_path: str, extras: list[str]) -> list[str]:

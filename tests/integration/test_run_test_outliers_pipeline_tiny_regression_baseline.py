@@ -1,13 +1,19 @@
 """
-Tiny self-contained regression-baseline test for the outliers pipeline.
+Tiny end-to-end test of the outlier pipeline with the default estimator.
 
-Mirrors test_run_test_all_metrics_tiny_regression_baseline.py exactly:
-  Run 1:  write baseline from current code
-  Run 2:  compare against that baseline → assert no regression
+One run on 800 images at 32^3 with 15% outliers: simulate the data set, run
+``pipeline_with_outliers`` with the default estimator (PPCA), and require that the outliers are
+found (recall) without flagging many clean images (precision).
 
-Both runs use identical randomly-generated volumes and the same dataset seed,
-so the comparison is a deterministic self-consistency check: code changes
-that legitimately worsen detection accuracy will fail here.
+This replaces a test that ran the pipeline twice and required the second run to score within 10% of
+the first. Both runs used the same code, so that test could not catch a change that worsens the
+detection, and it failed by chance: with the covariance estimator in about a third of runs, with the
+default estimator in an estimated 2% (the junk detection sometimes flags one more cluster of mostly
+clean images: 100 clusters on 800 images are 8 images each, scored from their 50 nearest images).
+
+The limits are absolute. Over 26 runs with the default estimator (A100 and H100) the recall was
+0.992-1.000 and the precision 0.706-0.795; the covariance estimator gives 0.52-0.58 and 0.52-0.57
+on the same data.
 
 Activation (same gate as the metrics tiny regression test):
   RUN_TINY_METRICS_INTEGRATION=1 pytest ... --run-integration --run-slow --run-gpu
@@ -17,12 +23,10 @@ Optional env vars:
   TINY_OUTLIERS_N_IMAGES       (default 800)
   TINY_OUTLIERS_PERCENT        (default 0.15)
   TINY_OUTLIERS_K_ROUNDS       (default 1)
-  TINY_OUTLIERS_TOL_FRAC       (default 0.10)
 """
 
 from __future__ import annotations
 
-import json
 import os
 import pickle
 import subprocess
@@ -33,7 +37,6 @@ import mrcfile
 import numpy as np
 import pytest
 from conftest import gpu_subprocess_env
-from helpers.metrics_regression import log_comparison_table
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow, pytest.mark.gpu, pytest.mark.io, pytest.mark.tiny_metrics]
 
@@ -41,9 +44,11 @@ _GRID = int(os.environ.get("TINY_OUTLIERS_GRID_SIZE", "32"))
 _N_IMAGES = int(os.environ.get("TINY_OUTLIERS_N_IMAGES", "800"))
 _PCT = float(os.environ.get("TINY_OUTLIERS_PERCENT", "0.15"))
 _K = int(os.environ.get("TINY_OUTLIERS_K_ROUNDS", "1"))
-_TOL = float(os.environ.get("TINY_OUTLIERS_TOL_FRAC", "0.10"))
 _PARTICLES_PER_CLUSTER = int(os.environ.get("TINY_OUTLIERS_PARTICLES_PER_CLUSTER", "50"))
 _N_VOLS = 12
+# Lowest values allowed in round 1; see the module docstring for the values the pipeline gives.
+_MIN_RECALL = 0.95
+_MIN_PRECISION = 0.65
 
 
 # ---------------------------------------------------------------------------
@@ -86,14 +91,8 @@ def _write_volumes(prefix: Path, n_vols: int = _N_VOLS, grid: int = _GRID) -> No
 # ---------------------------------------------------------------------------
 
 
-def _run_and_score(
-    output_dir: Path,
-    volumes_prefix: Path,
-    baseline_json: Path,
-    overwrite_baseline: bool,
-    env: dict[str, str],
-) -> tuple[dict, dict]:
-    """Run the full outliers pipeline; return (scores, regression_report)."""
+def _run_and_score(output_dir: Path, volumes_prefix: Path, env: dict[str, str]) -> dict:
+    """Simulate the data set, run the outlier pipeline and return its detection scores."""
     from recovar.commands.run_test_outliers_pipeline import create_outlier_volume
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -193,30 +192,7 @@ def _run_and_score(
         scores[f"inlier_count_round_{r}"] = float(len(inliers))
         scores[f"outlier_count_round_{r}"] = float(len(det_out))
 
-    report: dict = {"checked_metrics": 0, "failures": [], "status": "unknown"}
-
-    if overwrite_baseline or not baseline_json.exists():
-        baseline_json.parent.mkdir(parents=True, exist_ok=True)
-        with open(baseline_json, "w") as f:
-            json.dump(scores, f, indent=2, sort_keys=True)
-        report["status"] = "baseline_written"
-        return scores, report
-
-    with open(baseline_json) as f:
-        baseline = json.load(f)
-
-    checked, failures = log_comparison_table(scores, baseline, _TOL, title="Tiny Outliers Regression Baseline")
-
-    report["checked_metrics"] = checked
-    report["failures"] = failures
-    report["status"] = "checked"
-
-    # Save regression report alongside scores
-    report_json = pipeline_out / "outlier_regression_report.json"
-    with open(report_json, "w") as f:
-        json.dump(report, f, indent=2)
-
-    return scores, report
+    return scores
 
 
 # ---------------------------------------------------------------------------
@@ -224,60 +200,18 @@ def _run_and_score(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="Known flaky: run-to-run GPU nondeterminism on 800 images at 32^3 moves outlier_recall by "
-    "0.13-0.17, past the 0.10 tolerance, in about a third of runs on unchanged code.",
-)
-def test_run_test_outliers_pipeline_tiny_regression_uses_saved_baseline(tmp_path):
-    """
-    End-to-end outlier regression gate (same pattern as the metrics test):
-
-    Run 1: generate volumes + dataset + pipeline → write baseline JSON
-    Run 2: same volumes + dataset + pipeline → compare against baseline
-
-    Both runs use the same generated volumes, so any stochasticity in the
-    pipeline is the only source of difference.  Failures indicate genuine
-    accuracy regressions.
-    """
-    tol_frac = float(os.environ.get("TINY_OUTLIERS_TOL_FRAC", str(_TOL)))
-
+def test_outliers_pipeline_tiny_default_estimator_finds_the_outliers(tmp_path):
+    """The default pipeline finds the simulated outliers of a tiny data set and keeps the clean images."""
     vols_prefix = tmp_path / "vol"
     _write_volumes(vols_prefix, n_vols=_N_VOLS, grid=_GRID)
-    baseline_json = tmp_path / "baseline" / "outlier_scores.json"
-    env = gpu_subprocess_env()
+    scores = _run_and_score(output_dir=tmp_path / "run", volumes_prefix=vols_prefix, env=gpu_subprocess_env())
 
-    # Run 1: write baseline
-    first_scores, first_report = _run_and_score(
-        output_dir=tmp_path / "run_first",
-        volumes_prefix=vols_prefix,
-        baseline_json=baseline_json,
-        overwrite_baseline=True,
-        env=env,
-    )
-    assert baseline_json.exists(), "baseline JSON must be written after run 1"
-    assert first_report.get("status") == "baseline_written"
+    print(f"\nTiny outlier detection, default estimator (grid={_GRID}, n={_N_IMAGES}):")
+    for key in sorted(scores):
+        print(f"  {key:32s} {scores[key]:.4f}")
 
-    # Run 2: compare against baseline
-    second_scores, second_report = _run_and_score(
-        output_dir=tmp_path / "run_second",
-        volumes_prefix=vols_prefix,
-        baseline_json=baseline_json,
-        overwrite_baseline=False,
-        env=env,
-    )
-    assert second_report.get("status") == "checked", f"expected status='checked', got: {second_report}"
-    assert int(second_report.get("checked_metrics", 0)) > 0, (
-        "no numeric metrics were compared; check baseline/scores dicts"
-    )
-    assert second_report.get("failures") == [], "outlier detection regressions:\n" + "\n".join(
-        second_report.get("failures", [])
-    )
-
-    # Cross-check: directional keys must be present in both runs
-    directional_keys = [
-        k
-        for k in sorted(set(first_scores) & set(second_scores))
-        if isinstance(second_scores[k], (int, float)) and any(tok in k for tok in ("recall", "precision", "f1"))
-    ]
-    assert directional_keys, "expected at least one recall/precision/f1 metric to appear in both runs"
+    assert "outlier_recall_round_1" in scores, f"round 1 wrote no inliers file; scores: {scores}"
+    recall = scores["outlier_recall_round_1"]
+    precision = scores["outlier_precision_round_1"]
+    assert recall >= _MIN_RECALL, f"round-1 recall {recall:.3f} is below {_MIN_RECALL}"
+    assert precision >= _MIN_PRECISION, f"round-1 precision {precision:.3f} is below {_MIN_PRECISION}"
